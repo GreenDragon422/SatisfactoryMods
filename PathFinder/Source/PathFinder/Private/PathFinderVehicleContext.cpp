@@ -1,5 +1,7 @@
 #include "PathFinderVehicleContext.h"
 
+using namespace PathFinder::Vehicle;
+
 #include "FGCharacterPlayer.h"
 #include "GameFramework/PlayerController.h"
 #include "WheeledVehicles/FGWheeledVehicle.h"

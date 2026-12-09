@@ -1,5 +1,7 @@
 #include "PathFinderRouteMapSnapshot.h"
 
+using namespace PathFinder::RouteMap;
+
 bool FPathFinderRouteMapSnapshot::ReplaceAllSegments(const TMap<FString, TArray<FVector>>& CandidateWorldPointsBySegmentKey)
 {
 	bool bGeometryChanged = !bInitialized || CandidateWorldPointsBySegmentKey.Num() != WorldPointsBySegmentKey.Num();

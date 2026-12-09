@@ -2,6 +2,9 @@
 
 #include "CoreMinimal.h"
 
+namespace PathFinder::RouteMap
+{
+
 class FPathFinderRouteMapSnapshot
 {
 public:
@@ -15,3 +18,4 @@ private:
 	bool bInitialized{false};
 	TMap<FString, TArray<FVector>> WorldPointsBySegmentKey;
 };
+}

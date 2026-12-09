@@ -1,9 +1,13 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "Engine/GameInstance.h"
 #include "Misc/AutomationTest.h"
 #include "PathFinderRouteMapSnapshot.h"
+#include "PathFinderRouteMapSubsystem.h"
 
-namespace
+using namespace PathFinder::RouteMap;
+
+namespace PathFinder::Tests::RouteMapSnapshot
 {
 	TArray<FVector> MakeWorldPoints(std::initializer_list<FVector> WorldPoints)
 	{
@@ -15,6 +19,8 @@ namespace
 		return Result;
 	}
 }
+
+using namespace PathFinder::Tests::RouteMapSnapshot;
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FPathFinderRouteMapSnapshotOnlyChangesForDifferentGeometryTest,

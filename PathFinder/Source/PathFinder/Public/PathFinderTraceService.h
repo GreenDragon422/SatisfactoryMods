@@ -3,16 +3,24 @@
 #include "CoreMinimal.h"
 #include "PathFinderRouteTypes.h"
 
-struct FPathFinderVehicleContext;
 struct FVehiclePathNetworkSegmentData;
 class UFGVehiclePathNetwork;
 class UFGVehiclePathPreset;
 
+namespace PathFinder::Vehicle
+{
+	struct FPathFinderVehicleContext;
+}
+
+namespace PathFinder::Routing
+{
+
 class FPathFinderTraceService
 {
 public:
-	static FPathFinderRouteScanResult ScanRoute(const FPathFinderVehicleContext& Context);
-	static FPathFinderLegResult TraceLeg(const FPathFinderVehicleContext& Context, const FPathFinderRouteLeg& Leg);
+	static FPathFinderRouteScanResult ScanRoute(const Vehicle::FPathFinderVehicleContext& Context, bool bIncludeDiagnostics = true);
+	static FPathFinderLegResult TraceLeg(const Vehicle::FPathFinderVehicleContext& Context, const FPathFinderRouteLeg& Leg, bool bIncludeDiagnostics = true);
+	static void CompletePathEndpoints(const FGuid& FromNodeGuid, const FGuid& ToNodeGuid, TArray<FGuid>& PathNodeGuids);
 
 private:
 	static void PopulateNetworkSummary(UFGVehiclePathNetwork* PathNetwork, const UFGVehiclePathPreset* VehiclePathPreset, FPathFinderLegResult& Result);
@@ -23,3 +31,4 @@ private:
 	static void BuildReachableSamples(UFGVehiclePathNetwork* PathNetwork, const FGuid& StartNodeGuid, const UFGVehiclePathPreset* VehiclePathPreset, TArray<FPathFinderPaintSample>& PaintSamples);
 	static void NormalizeSamples(TArray<FPathFinderPaintSample>& PaintSamples);
 };
+}

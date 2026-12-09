@@ -1,11 +1,14 @@
 #include "PathFinderTraceService.h"
 
+using namespace PathFinder::Routing;
+using namespace PathFinder::Vehicle;
+
 #include "PathFinderVehicleContext.h"
 #include "WheeledVehicles/FGVehicleSubsystem.h"
 #include "WheeledVehicles/FGWheeledVehicle.h"
 #include "WheeledVehicles/FGWheeledVehicleIdentifier.h"
 
-FPathFinderRouteScanResult FPathFinderTraceService::ScanRoute(const FPathFinderVehicleContext& Context)
+FPathFinderRouteScanResult FPathFinderTraceService::ScanRoute(const FPathFinderVehicleContext& Context, const bool bIncludeDiagnostics)
 {
 	FPathFinderRouteScanResult ScanResult;
 
@@ -25,14 +28,14 @@ FPathFinderRouteScanResult FPathFinderTraceService::ScanRoute(const FPathFinderV
 	ScanResult.LegResults.Reserve(Legs.Num());
 	for (const FPathFinderRouteLeg& Leg : Legs)
 	{
-		ScanResult.LegResults.Add(TraceLeg(Context, Leg));
+		ScanResult.LegResults.Add(TraceLeg(Context, Leg, bIncludeDiagnostics));
 	}
 
 	ScanResult.Detail = FString::Printf(TEXT("scanned %d directed loop legs"), ScanResult.LegResults.Num());
 	return ScanResult;
 }
 
-FPathFinderLegResult FPathFinderTraceService::TraceLeg(const FPathFinderVehicleContext& Context, const FPathFinderRouteLeg& Leg)
+FPathFinderLegResult FPathFinderTraceService::TraceLeg(const FPathFinderVehicleContext& Context, const FPathFinderRouteLeg& Leg, const bool bIncludeDiagnostics)
 {
 	FPathFinderLegResult Result;
 	Result.Leg = Leg;
@@ -74,14 +77,18 @@ FPathFinderLegResult FPathFinderTraceService::TraceLeg(const FPathFinderVehicleC
 		return Result;
 	}
 
-	PopulateNetworkSummary(PathNetwork, Context.VehiclePathPreset, Result);
-	Result.bHasFromNodeLocation = TryResolveNodeLocation(PathNetwork, Leg.FromNodeGuid, Result.FromNodeLocation);
-	Result.bHasToNodeLocation = TryResolveNodeLocation(PathNetwork, Leg.ToNodeGuid, Result.ToNodeLocation);
-	RunIndependentSearch(PathNetwork, Context.VehiclePathPreset, Result);
+	if (bIncludeDiagnostics)
+	{
+		PopulateNetworkSummary(PathNetwork, Context.VehiclePathPreset, Result);
+		Result.bHasFromNodeLocation = TryResolveNodeLocation(PathNetwork, Leg.FromNodeGuid, Result.FromNodeLocation);
+		Result.bHasToNodeLocation = TryResolveNodeLocation(PathNetwork, Leg.ToNodeGuid, Result.ToNodeLocation);
+		RunIndependentSearch(PathNetwork, Context.VehiclePathPreset, Result);
+	}
 
 	const bool bFoundPath = PathNetwork->FindVehiclePath(Leg.FromNodeGuid, Leg.ToNodeGuid, Context.VehiclePathPreset, Result.PathNodeGuids);
 	if (bFoundPath)
 	{
+		CompletePathEndpoints(Leg.FromNodeGuid, Leg.ToNodeGuid, Result.PathNodeGuids);
 		Result.Status = EPathFinderLegStatus::Reachable;
 		Result.Detail = FString::Printf(TEXT("path contains %d nodes"), Result.PathNodeGuids.Num());
 		BuildSuccessfulPathSamples(PathNetwork, Result.PathNodeGuids, Result.PaintSamples);
@@ -92,6 +99,23 @@ FPathFinderLegResult FPathFinderTraceService::TraceLeg(const FPathFinderVehicleC
 	Result.Detail = TEXT("no valid path found; painting reachable directed segments from leg start");
 	BuildReachableSamples(PathNetwork, Leg.FromNodeGuid, Context.VehiclePathPreset, Result.PaintSamples);
 	return Result;
+}
+
+void FPathFinderTraceService::CompletePathEndpoints(const FGuid& FromNodeGuid, const FGuid& ToNodeGuid, TArray<FGuid>& PathNodeGuids)
+{
+	if (!FromNodeGuid.IsValid() || !ToNodeGuid.IsValid())
+	{
+		return;
+	}
+
+	if (PathNodeGuids.IsEmpty() || PathNodeGuids[0] != FromNodeGuid)
+	{
+		PathNodeGuids.Insert(FromNodeGuid, 0);
+	}
+	if (PathNodeGuids.Last() != ToNodeGuid)
+	{
+		PathNodeGuids.Add(ToNodeGuid);
+	}
 }
 
 void FPathFinderTraceService::PopulateNetworkSummary(UFGVehiclePathNetwork* PathNetwork, const UFGVehiclePathPreset* VehiclePathPreset, FPathFinderLegResult& Result)

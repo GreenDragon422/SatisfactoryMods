@@ -9,14 +9,15 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 #include "WheeledVehicles/FGVehiclePathSegment.h"
+#include "FGSignificanceInterface.h"
 
-namespace
+namespace PathFinder::RouteOverlay::Component
 {
 	constexpr float PathFinderOverlayStripWidthScale = 0.7f;
 	constexpr float PathFinderOverlayStripHeightScale = 0.08f;
 	constexpr float PathFinderOverlayLabelLiftCentimeters = 32.0f;
 	constexpr float PathFinderOverlayLabelWorldSize = 90.0f;
-	const TCHAR* PathFinderRouteTrafficMaterialPath = TEXT("/PathFinder/RouteTraffic/M_PathFinderRouteTraffic.M_PathFinderRouteTraffic");
+	const TCHAR* PathFinderRouteTrafficMaterialPath = TEXT("/PathFinder2/RouteTraffic/M_PathFinderRouteTraffic.M_PathFinderRouteTraffic");
 
 	struct FPathFinderOverlayMaterialResolution
 	{
@@ -122,38 +123,81 @@ namespace
 	}
 }
 
+using namespace PathFinder::RouteOverlay::Component;
+
 bool UPathFinderRouteOverlayComponent::DrawPaintSample(AFGVehiclePathSegment* SegmentActor, const FLinearColor& Color, const bool bColorChanged, const FString& InitialLabelText)
 {
+	if (SegmentActor != GetOwner() || !RefreshCullDistance())
+	{
+		HideOverlay();
+		return false;
+	}
 	if (!EnsureOffsetSpline(SegmentActor))
 	{
 		return false;
 	}
 
-	UpdateSplineMeshes(Color, bColorChanged);
-	if (InitialLabelText.IsEmpty())
+	if (!UpdateSplineMeshes(Color, bColorChanged))
 	{
-		if (LabelComponent != nullptr)
-		{
-			LabelComponent->SetVisibility(false);
-		}
+		return false;
 	}
-	else
-	{
-		EnsureLabel(InitialLabelText);
-		if (LabelComponent != nullptr)
-		{
-			LabelComponent->SetVisibility(true);
-		}
-	}
-	return OffsetSplineComponent != nullptr && OffsetSplineComponent->GetNumberOfSplinePoints() > 1;
+	SetLabelText(InitialLabelText);
+	return true;
 }
 
 void UPathFinderRouteOverlayComponent::SetLabelText(const FString& LabelText)
 {
-	if (LabelComponent != nullptr)
+	if (!RefreshCullDistance())
+	{
+		HideOverlay();
+		return;
+	}
+	if (!LabelText.IsEmpty() && !IsValid(LabelComponent))
+	{
+		EnsureLabel(LabelText);
+	}
+	if (IsValid(LabelComponent) && LabelComponent->IsVisible() != !LabelText.IsEmpty())
+	{
+		LabelComponent->SetVisibility(!LabelText.IsEmpty());
+	}
+	if (IsValid(LabelComponent) && LastLabelText != LabelText)
 	{
 		LabelComponent->SetText(FText::FromString(LabelText));
+		LastLabelText = LabelText;
 	}
+}
+
+bool UPathFinderRouteOverlayComponent::RefreshCullDistance()
+{
+	const AFGVehiclePathSegment* Segment = Cast<AFGVehiclePathSegment>(GetOwner());
+	if (!IsValid(Segment))
+	{
+		return false;
+	}
+	const float Distance = bUnlimitedRange ? 0.0f : IFGSignificanceInterface::Execute_GetSignificanceRange(Segment);
+	if (!FMath::IsFinite(Distance) || (!bUnlimitedRange && Distance <= 0.0f)) return false;
+	if (OverlayCullDistance != Distance)
+	{
+		OverlayCullDistance = Distance;
+		for (USplineMeshComponent* Mesh : SplineMeshComponents)
+		{
+			if (IsValid(Mesh))
+			{
+				Mesh->SetCullDistance(Distance);
+			}
+		}
+		if (IsValid(LabelComponent))
+		{
+			LabelComponent->SetCullDistance(Distance);
+		}
+	}
+	return true;
+}
+
+void UPathFinderRouteOverlayComponent::SetUnlimitedRange(const bool bUnlimited)
+{
+	bUnlimitedRange = bUnlimited;
+	if (!RefreshCullDistance()) HideOverlay();
 }
 
 void UPathFinderRouteOverlayComponent::SetColor(const FLinearColor& Color)
@@ -161,6 +205,25 @@ void UPathFinderRouteOverlayComponent::SetColor(const FLinearColor& Color)
 	for (UMaterialInstanceDynamic* DynamicMaterialInstance : DynamicMaterialInstances)
 	{
 		ApplyPathFinderOverlayMaterialColor(DynamicMaterialInstance, Color);
+	}
+}
+
+void UPathFinderRouteOverlayComponent::HideOverlay()
+{
+	if (OffsetSplineComponent != nullptr)
+	{
+		OffsetSplineComponent->SetVisibility(false);
+	}
+	if (LabelComponent != nullptr)
+	{
+		LabelComponent->SetVisibility(false);
+	}
+	for (USplineMeshComponent* SplineMeshComponent : SplineMeshComponents)
+	{
+		if (SplineMeshComponent != nullptr)
+		{
+			SplineMeshComponent->SetVisibility(false);
+		}
 	}
 }
 
@@ -271,6 +334,8 @@ bool UPathFinderRouteOverlayComponent::EnsureOffsetSpline(AFGVehiclePathSegment*
 		const FVector Direction = GetPathFinderOverlaySplinePointDirection(SourceSplineComponent, SplinePointIndex);
 		if (Direction.IsNearlyZero())
 		{
+			OffsetSplineComponent->DestroyComponent();
+			OffsetSplineComponent = nullptr;
 			return false;
 		}
 
@@ -323,6 +388,7 @@ bool UPathFinderRouteOverlayComponent::EnsureLabel(const FString& InitialLabelTe
 	LabelComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	LabelComponent->SetGenerateOverlapEvents(false);
 	LabelComponent->SetCastShadow(false);
+	LabelComponent->SetCullDistance(OverlayCullDistance);
 	LabelComponent->SetHorizontalAlignment(EHTA_Center);
 	LabelComponent->SetVerticalAlignment(EVRTA_TextCenter);
 	LabelComponent->SetWorldSize(PathFinderOverlayLabelWorldSize);
@@ -333,19 +399,41 @@ bool UPathFinderRouteOverlayComponent::EnsureLabel(const FString& InitialLabelTe
 	const FRotator LabelRotation = MakeHorizontalLabelRotation(LabelDirection);
 	LabelComponent->SetWorldLocation(LabelLocation);
 	LabelComponent->SetWorldRotation(LabelRotation);
+	LastLabelText = InitialLabelText;
 	return true;
 }
 
-void UPathFinderRouteOverlayComponent::UpdateSplineMeshes(const FLinearColor& Color, const bool bColorChanged)
+bool UPathFinderRouteOverlayComponent::UpdateSplineMeshes(const FLinearColor& Color, const bool bColorChanged)
 {
 	AActor* MeshOwner = GetOwner();
 	UStaticMesh* StripStaticMesh = ResolvePathFinderOverlaySplineStaticMesh();
-	if (MeshOwner == nullptr || OffsetSplineComponent == nullptr || StripStaticMesh == nullptr)
+	if (MeshOwner == nullptr || OffsetSplineComponent == nullptr || StripStaticMesh == nullptr || ResolvePathFinderOverlaySplineMaterial() == nullptr)
 	{
-		return;
+		return false;
 	}
 
 	const int32 DesiredMeshComponentCount = FMath::Max(0, OffsetSplineComponent->GetNumberOfSplinePoints() - 1);
+	if (DesiredMeshComponentCount == 0)
+	{
+		return false;
+	}
+	for (USplineMeshComponent* SplineMeshComponent : SplineMeshComponents)
+	{
+		if (!IsValid(SplineMeshComponent) || !SplineMeshComponent->IsRegistered() || SplineMeshComponent->GetStaticMesh() != StripStaticMesh)
+		{
+			for (USplineMeshComponent* ExistingMesh : SplineMeshComponents)
+			{
+				if (IsValid(ExistingMesh))
+				{
+					ExistingMesh->DestroyComponent();
+				}
+			}
+			SplineMeshComponents.Reset();
+			DynamicMaterialInstances.Reset();
+			bOverlayGeometryDirty = true;
+			break;
+		}
+	}
 	const bool bMeshComponentCountChanged = SplineMeshComponents.Num() != DesiredMeshComponentCount;
 	const bool bShouldUpdateGeometry = bOverlayGeometryDirty || bMeshComponentCountChanged;
 	while (SplineMeshComponents.Num() > DesiredMeshComponentCount)
@@ -369,7 +457,7 @@ void UPathFinderRouteOverlayComponent::UpdateSplineMeshes(const FLinearColor& Co
 		USplineMeshComponent* SplineMeshComponent = NewObject<USplineMeshComponent>(MeshOwner, USplineMeshComponent::StaticClass(), ComponentName);
 		if (SplineMeshComponent == nullptr)
 		{
-			return;
+			return false;
 		}
 
 		SplineMeshComponent->SetMobility(EComponentMobility::Movable);
@@ -377,6 +465,7 @@ void UPathFinderRouteOverlayComponent::UpdateSplineMeshes(const FLinearColor& Co
 		SplineMeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		SplineMeshComponent->SetGenerateOverlapEvents(false);
 		SplineMeshComponent->SetCastShadow(false);
+		SplineMeshComponent->SetCullDistance(OverlayCullDistance);
 		SplineMeshComponent->SetStaticMesh(StripStaticMesh);
 		SplineMeshComponent->SetForwardAxis(ESplineMeshAxis::X, false);
 		SplineMeshComponent->SetSplineUpDir(FVector::UpVector, false);
@@ -401,9 +490,9 @@ void UPathFinderRouteOverlayComponent::UpdateSplineMeshes(const FLinearColor& Co
 	for (int32 SplineMeshIndex = 0; SplineMeshIndex < DesiredMeshComponentCount; ++SplineMeshIndex)
 	{
 		USplineMeshComponent* SplineMeshComponent = SplineMeshComponents[SplineMeshIndex];
-		if (SplineMeshComponent == nullptr)
+		if (!IsValid(SplineMeshComponent) || !SplineMeshComponent->IsRegistered() || SplineMeshComponent->GetStaticMesh() != StripStaticMesh)
 		{
-			continue;
+			return false;
 		}
 
 		if (bShouldUpdateGeometry)
@@ -448,9 +537,11 @@ void UPathFinderRouteOverlayComponent::UpdateSplineMeshes(const FLinearColor& Co
 		{
 			SplineMeshComponent->UpdateMesh();
 		}
+		SplineMeshComponent->SetVisibility(true);
 	}
 
 	bOverlayGeometryDirty = false;
+	return true;
 }
 
 void UPathFinderRouteOverlayComponent::DestroyOverlayComponents()

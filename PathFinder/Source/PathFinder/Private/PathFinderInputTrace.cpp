@@ -1,5 +1,7 @@
 #include "PathFinderInputTrace.h"
 
+using namespace PathFinder::Console;
+
 DEFINE_LOG_CATEGORY_STATIC(LogPathFinderInputTrace, Log, All);
 
 void FPathFinderInputTrace::SetEnabled(bool bNewEnabled)

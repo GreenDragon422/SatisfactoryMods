@@ -1,69 +1,33 @@
 #include "PathFinderRouteMapSubsystem.h"
 
+
+using namespace PathFinder::RouteMap;
+using namespace PathFinder::Routing;
+using namespace PathFinder::Vehicle;
+
 #include "Components/SplineComponent.h"
-#include "Engine/Canvas.h"
 #include "Engine/CanvasRenderTarget2D.h"
-#include "Engine/Texture2D.h"
-#include "Kismet/KismetRenderingLibrary.h"
-#include "UObject/StrongObjectPtr.h"
+#include "PathFinderRouteMapProjection.h"
+#include "PathFinderRouteMapRenderer.h"
 #include "WheeledVehicles/FGVehiclePathNode.h"
 #include "WheeledVehicles/FGVehiclePathSegment.h"
 #include "WheeledVehicles/FGVehicleSubsystem.h"
+#include "WheeledVehicles/FGWheeledVehicleIdentifier.h"
 
-namespace
+#define PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE(Message) \
+	do \
+	{ \
+	} while (false)
+
+#define PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(Format, ...) \
+	do \
+	{ \
+	} while (false)
+
+namespace PathFinder::RouteMap::Subsystem
 {
-	constexpr int32 RouteMapTextureSize = 8192;
-	constexpr float RouteLineThickness = 6.0f;
-	constexpr float RouteDirectionMarkerSize = 11.0f;
 	constexpr float RouteMapSplineSampleIntervalCentimeters = 1000.0f;
-	constexpr double WestBoundCentimeters = -324698.832031;
-	constexpr double EastBoundCentimeters = 425301.832031;
-	constexpr double NorthBoundCentimeters = -375000.0;
-	constexpr double SouthBoundCentimeters = 375000.0;
-	const FLinearColor PathFinderRouteLineFicsitOrange = FLinearColor::FromSRGBColor(FColor(242, 101, 17, 235));
-	const FLinearColor PathFinderRouteLineAssignedBlue = FLinearColor::FromSRGBColor(FColor(36, 146, 255, 245));
-	const FLinearColor PathFinderRouteLineUnusedGrey = FLinearColor::FromSRGBColor(FColor(105, 105, 105, 220));
-	const TCHAR* RouteDirectionMarkerTexturePath = TEXT("/PathFinder/RouteMap/T_PathFinderRouteDirection.T_PathFinderRouteDirection");
-
-	UTexture2D* GetRouteDirectionMarkerTexture()
-	{
-		static TStrongObjectPtr<UTexture2D> DirectionMarkerTexture;
-		if (!DirectionMarkerTexture.IsValid())
-		{
-			DirectionMarkerTexture.Reset(LoadObject<UTexture2D>(nullptr, RouteDirectionMarkerTexturePath));
-		}
-		return DirectionMarkerTexture.Get();
-	}
-
-	void DrawRouteDirectionMarker(UCanvas* Canvas, const FVector2D& MarkerCenter, const FVector2D& CardinalDirection)
-	{
-		UTexture2D* DirectionMarkerTexture = GetRouteDirectionMarkerTexture();
-		if (Canvas == nullptr || DirectionMarkerTexture == nullptr)
-		{
-			return;
-		}
-
-		const float RotationDegrees = FMath::RadiansToDegrees(FMath::Atan2(CardinalDirection.Y, CardinalDirection.X));
-		const FVector2D MarkerDimensions(RouteDirectionMarkerSize, RouteDirectionMarkerSize);
-
-		Canvas->K2_DrawTexture(
-			DirectionMarkerTexture,
-			MarkerCenter - MarkerDimensions * 0.5f,
-			MarkerDimensions,
-			FVector2D::ZeroVector,
-			FVector2D::UnitVector,
-			FLinearColor::White,
-			BLEND_Translucent,
-			RotationDegrees,
-			FVector2D(0.5f, 0.5f));
-	}
-
-	FVector2D ProjectRouteWorldPoint(const FVector& WorldPoint)
-	{
-		const double HorizontalAlpha = (WorldPoint.X - WestBoundCentimeters) / (EastBoundCentimeters - WestBoundCentimeters);
-		const double VerticalAlpha = (WorldPoint.Y - NorthBoundCentimeters) / (SouthBoundCentimeters - NorthBoundCentimeters);
-		return FVector2D(HorizontalAlpha * RouteMapTextureSize, VerticalAlpha * RouteMapTextureSize);
-	}
+	constexpr double RouteMapWorkBudgetSeconds = 0.002;
 
 	FString MakePathSegmentKey(const FGuid& FirstNodeGuid, const FGuid& SecondNodeGuid)
 	{
@@ -90,6 +54,15 @@ namespace
 		return MakePathSegmentKey(
 			PathSegment->GetStartPathNodeGuid(),
 			EndNode != nullptr ? EndNode->GetPathNodeGUID() : FGuid());
+	}
+
+	bool ParseRouteCacheSegmentKey(const FString& RouteSegmentKey, FGuid& FromNodeGuid, FGuid& ToNodeGuid)
+	{
+		FString FromNodeText;
+		FString ToNodeText;
+		return RouteSegmentKey.Split(TEXT("->"), &FromNodeText, &ToNodeText) &&
+			FGuid::Parse(FromNodeText, FromNodeGuid) &&
+			FGuid::Parse(ToNodeText, ToNodeGuid);
 	}
 
 	void SampleSpline(const USplineComponent* SplineComponent, TArray<FVector>& WorldPoints)
@@ -143,107 +116,33 @@ namespace
 		}
 	}
 
-	TMap<FString, TArray<FVector>> BuildAllPathSegmentGeometry(UObject* Owner, AFGVehicleSubsystem* VehicleSubsystem)
-	{
-		TMap<FString, TArray<FVector>> WorldPointsBySegmentKey;
-		if (Owner == nullptr || VehicleSubsystem == nullptr)
-		{
-			return WorldPointsBySegmentKey;
-		}
-
-		USplineComponent* SamplingSpline = NewObject<USplineComponent>(Owner, NAME_None, RF_Transient);
-		for (UFGVehiclePathNetwork* PathNetwork : VehicleSubsystem->GetAllPathNetworks())
-		{
-			if (PathNetwork == nullptr)
-			{
-				continue;
-			}
-
-			const TArray<FVehiclePathNetworkNodeData>& PathNodes = PathNetwork->GetPathNodes();
-			for (const FVehiclePathNetworkSegmentData& SegmentData : PathNetwork->GetPathSegments())
-			{
-				if (!PathNodes.IsValidIndex(SegmentData.FromNodeIndex) || !PathNodes.IsValidIndex(SegmentData.ToNodeIndex))
-				{
-					continue;
-				}
-
-				const FString SegmentKey = MakePathSegmentKey(
-					PathNodes[SegmentData.FromNodeIndex].PathNodeGuid,
-					PathNodes[SegmentData.ToNodeIndex].PathNodeGuid);
-				if (SegmentKey.IsEmpty())
-				{
-					continue;
-				}
-
-				TArray<FVector> WorldPoints;
-				BuildNetworkSegmentWorldPoints(PathNetwork, SegmentData, SamplingSpline, WorldPoints);
-				if (WorldPoints.Num() > 1)
-				{
-					WorldPointsBySegmentKey.Add(SegmentKey, MoveTemp(WorldPoints));
-				}
-			}
-		}
-		return WorldPointsBySegmentKey;
-	}
-
-	void DrawRoutePolyline(UCanvas* Canvas, const TArray<FVector>& WorldPoints, const FLinearColor& Color, const bool bDrawArrow)
-	{
-		if (Canvas == nullptr || WorldPoints.Num() < 2)
-		{
-			return;
-		}
-
-		float TotalLength = 0.0f;
-		for (int32 PointIndex = 1; PointIndex < WorldPoints.Num(); ++PointIndex)
-		{
-			const FVector2D StartPoint = ProjectRouteWorldPoint(WorldPoints[PointIndex - 1]);
-			const FVector2D EndPoint = ProjectRouteWorldPoint(WorldPoints[PointIndex]);
-			Canvas->K2_DrawLine(StartPoint, EndPoint, RouteLineThickness, Color);
-			TotalLength += FVector2D::Distance(StartPoint, EndPoint);
-		}
-
-		if (!bDrawArrow || TotalLength <= RouteDirectionMarkerSize)
-		{
-			return;
-		}
-
-		const float ArrowDistance = TotalLength * 0.5f;
-		float TraversedLength = 0.0f;
-		for (int32 PointIndex = 1; PointIndex < WorldPoints.Num(); ++PointIndex)
-		{
-			const FVector2D StartPoint = ProjectRouteWorldPoint(WorldPoints[PointIndex - 1]);
-			const FVector2D EndPoint = ProjectRouteWorldPoint(WorldPoints[PointIndex]);
-			const float SegmentLength = FVector2D::Distance(StartPoint, EndPoint);
-			if (TraversedLength + SegmentLength < ArrowDistance || SegmentLength <= UE_SMALL_NUMBER)
-			{
-				TraversedLength += SegmentLength;
-				continue;
-			}
-
-			const FVector2D Direction = (EndPoint - StartPoint) / SegmentLength;
-			const float SegmentAlpha = (ArrowDistance - TraversedLength) / SegmentLength;
-			const FVector2D MarkerCenter = FMath::Lerp(StartPoint, EndPoint, SegmentAlpha);
-			const FVector2D CardinalDirection = FMath::Abs(Direction.X) >= FMath::Abs(Direction.Y)
-				? FVector2D(FMath::Sign(Direction.X), 0.0f)
-				: FVector2D(0.0f, FMath::Sign(Direction.Y));
-			DrawRouteDirectionMarker(Canvas, MarkerCenter, CardinalDirection);
-			return;
-		}
-	}
 }
+
+using namespace PathFinder::RouteMap::Subsystem;
 
 void UPathFinderRouteMapSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
-	bInitialPopulationRequested = true;
 }
 
 void UPathFinderRouteMapSubsystem::Deinitialize()
 {
+	PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE(TEXT("event=subsystem_deinitializing"));
 	RouteSnapshot.Reset();
 	VehicleRouteCache.Clear();
 	PendingPathSegmentRefreshes.Empty();
 	PendingPathSegmentRemovals.Empty();
+	PendingVehicleRouteRefreshes.Empty();
+	PendingVehicleRemovals.Empty();
+	InitialVehicles.Empty();
+	InitialPathNetworks.Empty();
+	SamplingSpline = nullptr;
+	RouteTileIndex.Reset();
+	RenderAssignedSegmentKeys.Empty();
+	RenderAssignedSamplesBySegmentKey.Empty();
+	PendingInitializationTileClears.Empty();
+	PendingDiagnosticTileClears.Empty();
+	ResetActiveDirtyTile();
 	RenderTarget = nullptr;
 	CachedWorld.Reset();
 	Super::Deinitialize();
@@ -260,14 +159,33 @@ void UPathFinderRouteMapSubsystem::Tick(float DeltaTime)
 
 	if (CachedWorld.Get() != World)
 	{
-		ResetForWorld(World);
-	}
-
-	if (!bInitialPopulationRequested && !bRouteUsageRefreshRequested && PendingPathSegmentRefreshes.IsEmpty() && PendingPathSegmentRemovals.IsEmpty())
-	{
 		return;
 	}
-	ProcessPendingPathChanges(World);
+
+	const double WorkDeadline = FPlatformTime::Seconds() + RouteMapWorkBudgetSeconds;
+	while (FPlatformTime::Seconds() < WorkDeadline)
+	{
+		if (!ProcessOnePendingDataItem(World))
+		{
+			break;
+		}
+	}
+
+	while (!HasPendingDataWork() && RenderTarget != nullptr && FPlatformTime::Seconds() < WorkDeadline)
+	{
+		if (ProcessOneInitializationTileClear())
+		{
+			continue;
+		}
+		if (ProcessOneDiagnosticTileClear())
+		{
+			continue;
+		}
+		if (!bRouteLayerVisible || !ProcessOneDirtyTileWorkItem())
+		{
+			break;
+		}
+	}
 }
 
 TStatId UPathFinderRouteMapSubsystem::GetStatId() const
@@ -277,7 +195,12 @@ TStatId UPathFinderRouteMapSubsystem::GetStatId() const
 
 bool UPathFinderRouteMapSubsystem::IsTickable() const
 {
-	return !IsTemplate();
+	return !IsTemplate() &&
+		(HasPendingDataWork() ||
+			(RenderTarget != nullptr && !PendingInitializationTileClears.IsEmpty()) ||
+			(RenderTarget != nullptr && !PendingDiagnosticTileClears.IsEmpty()) ||
+			(RenderTarget != nullptr && bRouteLayerVisible &&
+				(ActiveDirtyTileIndex != INDEX_NONE || RouteTileIndex.GetPendingDirtyTileCount() > 0)));
 }
 
 UWorld* UPathFinderRouteMapSubsystem::GetTickableGameObjectWorld() const
@@ -285,28 +208,47 @@ UWorld* UPathFinderRouteMapSubsystem::GetTickableGameObjectWorld() const
 	return GetWorld();
 }
 
+void UPathFinderRouteMapSubsystem::NotifyWorldReady(UWorld* World)
+{
+	if (World != nullptr && World->GetNetMode() != NM_DedicatedServer)
+	{
+		ResetForWorld(World);
+	}
+}
+
 UCanvasRenderTarget2D* UPathFinderRouteMapSubsystem::AcquireRenderTarget()
 {
 	if (RenderTarget == nullptr)
 	{
+		PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE(TEXT("event=render_target_create_started"));
 		RenderTarget = UCanvasRenderTarget2D::CreateCanvasRenderTarget2D(
 			this,
 			UCanvasRenderTarget2D::StaticClass(),
-			RouteMapTextureSize,
-			RouteMapTextureSize);
+			FPathFinderRouteMapProjection::TextureSize,
+			FPathFinderRouteMapProjection::TextureSize);
 		if (RenderTarget != nullptr)
 		{
 			RenderTarget->ClearColor = FLinearColor::Transparent;
 			RenderTarget->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA8;
 			RenderTarget->Filter = TF_Bilinear;
 			RenderTarget->UpdateResourceImmediate(true);
-			bNeedsRedraw = true;
+			RouteTileIndex.DiscardDirtyTilesExceptOccupied();
+			PendingInitializationTileClears.Empty();
+			for (int32 TileIndex = 0; TileIndex < RouteTileIndex.GetTileCount(); ++TileIndex)
+			{
+				PendingInitializationTileClears.Add(TileIndex);
+			}
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+				TEXT("event=render_target_created size=%dx%d initializationTiles=%d dirtyTiles=%d"),
+				RenderTarget->SizeX,
+				RenderTarget->SizeY,
+				PendingInitializationTileClears.Num(),
+				RouteTileIndex.GetPendingDirtyTileCount());
 		}
-	}
-
-	if (bNeedsRedraw && bRouteLayerVisible)
-	{
-		RedrawRouteLayer();
+		else
+		{
+			PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE(TEXT("event=render_target_create_failed"));
+		}
 	}
 	return RenderTarget;
 }
@@ -316,6 +258,10 @@ void UPathFinderRouteMapSubsystem::RequestPathSegmentRefresh(AFGVehiclePathSegme
 	if (PathSegment != nullptr)
 	{
 		PendingPathSegmentRefreshes.Add(PathSegment);
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=segment_refresh_queued segment=%s pendingRefreshes=%d"),
+			*MakePathSegmentKey(PathSegment),
+			PendingPathSegmentRefreshes.Num());
 	}
 }
 
@@ -326,17 +272,51 @@ void UPathFinderRouteMapSubsystem::RequestPathSegmentRemoval(AFGVehiclePathSegme
 	{
 		PendingPathSegmentRemovals.Add(SegmentKey);
 		PendingPathSegmentRefreshes.Remove(PathSegment);
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=segment_removal_queued segment=%s pendingRemovals=%d"),
+			*SegmentKey,
+			PendingPathSegmentRemovals.Num());
+	}
+	else
+	{
+		PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE(TEXT("event=segment_removal_rejected reason=invalid_segment_key"));
 	}
 }
 
-void UPathFinderRouteMapSubsystem::RequestRouteUsageRefresh()
+void UPathFinderRouteMapSubsystem::RequestVehicleRouteRefresh(AFGWheeledVehicleIdentifier* VehicleIdentifier)
 {
-	bRouteUsageRefreshRequested = true;
+	if (VehicleIdentifier != nullptr)
+	{
+		PendingVehicleRemovals.Remove(TObjectKey<AFGWheeledVehicleIdentifier>(VehicleIdentifier));
+		PendingVehicleRouteRefreshes.Add(VehicleIdentifier);
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=vehicle_route_refresh_queued vehicle=%s pendingVehicleRefreshes=%d"),
+			*GetNameSafe(VehicleIdentifier),
+			PendingVehicleRouteRefreshes.Num());
+	}
+}
+
+void UPathFinderRouteMapSubsystem::RequestVehicleRemoval(AFGWheeledVehicleIdentifier* VehicleIdentifier)
+{
+	if (VehicleIdentifier != nullptr)
+	{
+		PendingVehicleRouteRefreshes.Remove(VehicleIdentifier);
+		PendingVehicleRemovals.Add(TObjectKey<AFGWheeledVehicleIdentifier>(VehicleIdentifier));
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=vehicle_removal_queued vehicle=%s pendingVehicleRemovals=%d"),
+			*GetNameSafe(VehicleIdentifier),
+			PendingVehicleRemovals.Num());
+	}
 }
 
 bool UPathFinderRouteMapSubsystem::IsRouteLayerVisible() const
 {
 	return bRouteLayerVisible;
+}
+
+bool UPathFinderRouteMapSubsystem::IsRenderTargetAvailable() const
+{
+	return bRenderTargetAvailable;
 }
 
 int32 UPathFinderRouteMapSubsystem::GetRouteSegmentCount() const
@@ -371,7 +351,7 @@ bool UPathFinderRouteMapSubsystem::IsInitialPopulationRequested() const
 
 bool UPathFinderRouteMapSubsystem::IsRedrawPending() const
 {
-	return bNeedsRedraw;
+	return ActiveDirtyTileIndex != INDEX_NONE || RouteTileIndex.GetPendingDirtyTileCount() > 0;
 }
 
 FIntPoint UPathFinderRouteMapSubsystem::GetRenderTargetSize() const
@@ -379,6 +359,33 @@ FIntPoint UPathFinderRouteMapSubsystem::GetRenderTargetSize() const
 	return RenderTarget != nullptr
 		? FIntPoint(RenderTarget->SizeX, RenderTarget->SizeY)
 		: FIntPoint::ZeroValue;
+}
+
+int32 UPathFinderRouteMapSubsystem::GetPendingDirtyTileCount() const
+{
+	return RouteTileIndex.GetPendingDirtyTileCount() + (ActiveDirtyTileIndex != INDEX_NONE ? 1 : 0);
+}
+
+int32 UPathFinderRouteMapSubsystem::GetPendingDiagnosticTileClearCount() const
+{
+	return PendingDiagnosticTileClears.Num();
+}
+
+int32 UPathFinderRouteMapSubsystem::GetPendingInitializationTileClearCount() const
+{
+	return PendingInitializationTileClears.Num();
+}
+
+int32 UPathFinderRouteMapSubsystem::GetTileCountPerAxis() const
+{
+	return RouteTileIndex.GetTileCountPerAxis();
+}
+
+int32 UPathFinderRouteMapSubsystem::GetTileSegmentCount(const int32 TileIndex) const
+{
+	TArray<FString> SegmentKeys;
+	RouteTileIndex.GetSegmentKeysForTile(TileIndex, SegmentKeys);
+	return SegmentKeys.Num();
 }
 
 void UPathFinderRouteMapSubsystem::ToggleRouteLayerVisibility()
@@ -394,165 +401,558 @@ void UPathFinderRouteMapSubsystem::SetRouteLayerVisible(bool bVisible)
 	}
 
 	bRouteLayerVisible = bVisible;
-	if (bRouteLayerVisible && bNeedsRedraw)
-	{
-		RedrawRouteLayer();
-	}
 	OnVisibilityChanged.Broadcast(bRouteLayerVisible);
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=route_layer_visibility_changed visible=%s"), bRouteLayerVisible ? TEXT("true") : TEXT("false"));
 }
 
-void UPathFinderRouteMapSubsystem::SetNetworkUsageFilterEnabled(const bool bEnabled)
+void UPathFinderRouteMapSubsystem::RequestOccupiedTileRedraw()
 {
-	if (bNetworkUsageFilterEnabled == bEnabled)
+	RouteTileIndex.MarkAllOccupiedTilesDirty();
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=occupied_tile_redraw_queued pendingDirtyTiles=%d"),
+		RouteTileIndex.GetPendingDirtyTileCount());
+}
+
+void UPathFinderRouteMapSubsystem::RequestTileRedraw(const int32 TileIndex)
+{
+	if (TileIndex < 0 || TileIndex >= RouteTileIndex.GetTileCount())
 	{
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=tile_redraw_rejected tile=%d reason=out_of_range"), TileIndex);
 		return;
 	}
 
-	bNetworkUsageFilterEnabled = bEnabled;
-	bRouteUsageRefreshRequested = true;
-	bNeedsRedraw = true;
+	RouteTileIndex.MarkTileDirty(TileIndex);
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=tile_redraw_queued tile=%d pendingDirtyTiles=%d"),
+		TileIndex,
+		RouteTileIndex.GetPendingDirtyTileCount());
 }
 
-bool UPathFinderRouteMapSubsystem::IsNetworkUsageFilterEnabled() const
+void UPathFinderRouteMapSubsystem::RequestTileClear(const int32 TileIndex, const FLinearColor& ClearColor)
 {
-	return bNetworkUsageFilterEnabled;
+	if (TileIndex >= 0 && TileIndex < RouteTileIndex.GetTileCount())
+	{
+		PendingDiagnosticTileClears.Add(TileIndex, ClearColor);
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=diagnostic_tile_clear_queued tile=%d pendingDiagnosticClears=%d"),
+			TileIndex,
+			PendingDiagnosticTileClears.Num());
+	}
+	else
+	{
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=diagnostic_tile_clear_rejected tile=%d reason=out_of_range"), TileIndex);
+	}
+}
+
+void UPathFinderRouteMapSubsystem::RequestUnoccupiedTileClear(const FLinearColor& ClearColor)
+{
+	PendingDiagnosticTileClears.Empty();
+	for (int32 TileIndex = 0; TileIndex < RouteTileIndex.GetTileCount(); ++TileIndex)
+	{
+		TArray<FString> SegmentKeys;
+		RouteTileIndex.GetSegmentKeysForTile(TileIndex, SegmentKeys);
+		if (SegmentKeys.IsEmpty())
+		{
+			PendingDiagnosticTileClears.Add(TileIndex, ClearColor);
+		}
+	}
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=unoccupied_tile_clears_queued pendingDiagnosticClears=%d"),
+		PendingDiagnosticTileClears.Num());
 }
 
 void UPathFinderRouteMapSubsystem::ResetForWorld(UWorld* World)
 {
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=world_reset_started world=%s"),
+		World != nullptr ? *World->GetName() : TEXT("null"));
+	if (bRenderTargetAvailable)
+	{
+		bRenderTargetAvailable = false;
+		OnAvailabilityChanged.Broadcast(false);
+	}
 	CachedWorld = World;
+	RenderTarget = nullptr;
 	RouteSnapshot.Reset();
 	VehicleRouteCache.Clear();
+	RouteTileIndex.Reset();
+	RenderAssignedSegmentKeys.Empty();
+	RenderAssignedSamplesBySegmentKey.Empty();
+	PendingInitializationTileClears.Empty();
+	PendingDiagnosticTileClears.Empty();
+	ResetActiveDirtyTile();
 	PendingPathSegmentRefreshes.Empty();
 	PendingPathSegmentRemovals.Empty();
-	bInitialPopulationRequested = true;
-	bRouteUsageRefreshRequested = true;
-	bNeedsRedraw = true;
-	if (RenderTarget != nullptr)
+	PendingVehicleRouteRefreshes.Empty();
+	PendingVehicleRemovals.Empty();
+	InitialVehicles.Empty();
+	InitialPathNetworks.Empty();
+	InitialVehicleIndex = 0;
+	InitialPathNetworkIndex = 0;
+	InitialPathSegmentIndex = 0;
+	SamplingSpline = NewObject<USplineComponent>(this, NAME_None, RF_Transient);
+	AFGVehicleSubsystem* VehicleSubsystem = AFGVehicleSubsystem::Get(World);
+	if (VehicleSubsystem != nullptr)
 	{
-		UKismetRenderingLibrary::ClearRenderTarget2D(this, RenderTarget, FLinearColor::Transparent);
+		for (AFGWheeledVehicleIdentifier* VehicleIdentifier : VehicleSubsystem->GetAllVehicles())
+		{
+			InitialVehicles.Add(VehicleIdentifier);
+		}
+		for (UFGVehiclePathNetwork* PathNetwork : VehicleSubsystem->GetAllPathNetworks())
+		{
+			InitialPathNetworks.Add(PathNetwork);
+		}
 	}
+	bInitialPopulationRequested = true;
+	bInitialVehiclePopulationRequested = true;
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=world_reset_completed vehicles=%d networks=%d"),
+		InitialVehicles.Num(),
+		InitialPathNetworks.Num());
 }
 
-void UPathFinderRouteMapSubsystem::ProcessPendingPathChanges(UWorld* World)
+bool UPathFinderRouteMapSubsystem::HasPendingDataWork() const
 {
-	AFGVehicleSubsystem* VehicleSubsystem = AFGVehicleSubsystem::Get(World);
-	if (VehicleSubsystem == nullptr)
+	return bInitialPopulationRequested ||
+		bInitialVehiclePopulationRequested ||
+		!PendingPathSegmentRefreshes.IsEmpty() ||
+		!PendingPathSegmentRemovals.IsEmpty() ||
+		!PendingVehicleRouteRefreshes.IsEmpty() ||
+		!PendingVehicleRemovals.IsEmpty();
+}
+
+bool UPathFinderRouteMapSubsystem::ProcessOneInitialVehicle(UWorld* World)
+{
+	while (InitialVehicleIndex < InitialVehicles.Num())
 	{
-		return;
+		AFGWheeledVehicleIdentifier* VehicleIdentifier = InitialVehicles[InitialVehicleIndex++].Get();
+		if (VehicleIdentifier != nullptr)
+		{
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+				TEXT("event=initial_vehicle_route_refresh_started vehicle=%s"),
+				*GetNameSafe(VehicleIdentifier));
+			VehicleRouteCache.RefreshVehicle(
+				World,
+				World->GetFirstPlayerController(),
+				VehicleIdentifier);
+			RefreshAssignedRenderData(VehicleRouteCache.ConsumeDirtySegmentKeys());
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+				TEXT("event=initial_vehicle_route_refresh_completed vehicle=%s"),
+				*GetNameSafe(VehicleIdentifier));
+			return true;
+		}
+	}
+	bInitialVehiclePopulationRequested = false;
+	InitialVehicles.Empty();
+	return false;
+}
+
+bool UPathFinderRouteMapSubsystem::ProcessOneInitialPathSegment()
+
+{
+	while (InitialPathNetworkIndex < InitialPathNetworks.Num())
+	{
+		UFGVehiclePathNetwork* PathNetwork = InitialPathNetworks[InitialPathNetworkIndex].Get();
+		if (PathNetwork == nullptr || InitialPathSegmentIndex >= PathNetwork->GetPathSegments().Num())
+		{
+			++InitialPathNetworkIndex;
+			InitialPathSegmentIndex = 0;
+			continue;
+		}
+
+		const FVehiclePathNetworkSegmentData& SegmentData = PathNetwork->GetPathSegments()[InitialPathSegmentIndex++];
+		const TArray<FVehiclePathNetworkNodeData>& PathNodes = PathNetwork->GetPathNodes();
+		if (!PathNodes.IsValidIndex(SegmentData.FromNodeIndex) || !PathNodes.IsValidIndex(SegmentData.ToNodeIndex))
+		{
+			return true;
+		}
+
+		const FString SegmentKey = MakePathSegmentKey(
+			PathNodes[SegmentData.FromNodeIndex].PathNodeGuid,
+			PathNodes[SegmentData.ToNodeIndex].PathNodeGuid);
+		TArray<FVector> WorldPoints;
+		BuildNetworkSegmentWorldPoints(PathNetwork, SegmentData, SamplingSpline, WorldPoints);
+		if (!SegmentKey.IsEmpty() && WorldPoints.Num() > 1)
+		{
+			if (RouteSnapshot.UpdateSegment(SegmentKey, WorldPoints))
+			{
+				ReindexSegment(SegmentKey);
+				PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+					TEXT("event=initial_segment_indexed segment=%s points=%d pendingDirtyTiles=%d"),
+					*SegmentKey,
+					WorldPoints.Num(),
+					RouteTileIndex.GetPendingDirtyTileCount());
+			}
+		}
+		return true;
+	}
+	bInitialPopulationRequested = false;
+	InitialPathNetworks.Empty();
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=initial_population_completed segments=%d pendingDirtyTiles=%d"),
+		RouteSnapshot.GetWorldPointsBySegmentKey().Num(),
+		RouteTileIndex.GetPendingDirtyTileCount());
+	return false;
+}
+
+bool UPathFinderRouteMapSubsystem::ProcessOnePendingDataItem(UWorld* World)
+{
+	if (bInitialVehiclePopulationRequested && ProcessOneInitialVehicle(World))
+	{
+		return true;
+	}
+	if (bInitialPopulationRequested && ProcessOneInitialPathSegment())
+	{
+		return true;
 	}
 
-	bool bGeometryChanged = false;
-	bool bRouteUsageChanged = false;
-	if (bRouteUsageRefreshRequested)
+	if (!PendingVehicleRemovals.IsEmpty())
 	{
-		bRouteUsageRefreshRequested = false;
-		const FPathFinderVehicleRouteCacheUpdateResult RouteCacheResult = VehicleRouteCache.Update(
-			World,
-			World->GetFirstPlayerController(),
-			VehicleSubsystem->GetAllVehicles());
-		bRouteUsageChanged = RouteCacheResult.bRouteMembershipChanged;
-	}
-	if (bInitialPopulationRequested)
-	{
-		bInitialPopulationRequested = false;
-		bGeometryChanged |= RouteSnapshot.ReplaceAllSegments(BuildAllPathSegmentGeometry(this, VehicleSubsystem));
+		TSet<TObjectKey<AFGWheeledVehicleIdentifier>>::TIterator Iterator = PendingVehicleRemovals.CreateIterator();
+		const TObjectKey<AFGWheeledVehicleIdentifier> VehicleKey = *Iterator;
+		Iterator.RemoveCurrent();
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=vehicle_removal_started vehicleKey=%u"), GetTypeHash(VehicleKey));
+		VehicleRouteCache.RemoveVehicle(VehicleKey);
+		RefreshAssignedRenderData(VehicleRouteCache.ConsumeDirtySegmentKeys());
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=vehicle_removal_completed vehicleKey=%u"), GetTypeHash(VehicleKey));
+		return true;
 	}
 
-	for (const FString& SegmentKey : PendingPathSegmentRemovals)
+	if (!PendingVehicleRouteRefreshes.IsEmpty())
 	{
-		bGeometryChanged |= RouteSnapshot.RemoveSegment(SegmentKey);
+		TSet<TWeakObjectPtr<AFGWheeledVehicleIdentifier>>::TIterator Iterator = PendingVehicleRouteRefreshes.CreateIterator();
+		AFGWheeledVehicleIdentifier* VehicleIdentifier = Iterator->Get();
+		Iterator.RemoveCurrent();
+		if (VehicleIdentifier != nullptr)
+		{
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+				TEXT("event=vehicle_route_refresh_started vehicle=%s"),
+				*GetNameSafe(VehicleIdentifier));
+			VehicleRouteCache.RefreshVehicle(
+				World,
+				World->GetFirstPlayerController(),
+				VehicleIdentifier);
+			RefreshAssignedRenderData(VehicleRouteCache.ConsumeDirtySegmentKeys());
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+				TEXT("event=vehicle_route_refresh_completed vehicle=%s"),
+				*GetNameSafe(VehicleIdentifier));
+		}
+		else
+		{
+			PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE(TEXT("event=vehicle_route_refresh_skipped reason=destroyed_vehicle"));
+		}
+		return true;
 	}
-	PendingPathSegmentRemovals.Empty();
 
-	for (const TWeakObjectPtr<AFGVehiclePathSegment>& PathSegmentReference : PendingPathSegmentRefreshes)
+	if (!PendingPathSegmentRemovals.IsEmpty())
 	{
-		AFGVehiclePathSegment* PathSegment = PathSegmentReference.Get();
+		TSet<FString>::TIterator Iterator = PendingPathSegmentRemovals.CreateIterator();
+		const FString SegmentKey = *Iterator;
+		Iterator.RemoveCurrent();
+		if (RouteSnapshot.RemoveSegment(SegmentKey))
+		{
+			RouteTileIndex.RemoveSegment(SegmentKey);
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+				TEXT("event=segment_removed segment=%s pendingDirtyTiles=%d"),
+				*SegmentKey,
+				RouteTileIndex.GetPendingDirtyTileCount());
+		}
+		else
+		{
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=segment_removal_skipped segment=%s reason=not_in_snapshot"), *SegmentKey);
+		}
+		return true;
+	}
+
+	if (!PendingPathSegmentRefreshes.IsEmpty())
+	{
+		TSet<TWeakObjectPtr<AFGVehiclePathSegment>>::TIterator Iterator = PendingPathSegmentRefreshes.CreateIterator();
+		AFGVehiclePathSegment* PathSegment = Iterator->Get();
+		Iterator.RemoveCurrent();
 		if (PathSegment == nullptr)
 		{
-			continue;
+			PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE(TEXT("event=segment_refresh_skipped reason=destroyed_segment"));
+			return true;
 		}
 
 		const FString SegmentKey = MakePathSegmentKey(PathSegment);
 		if (SegmentKey.IsEmpty())
 		{
-			continue;
+			PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE(TEXT("event=segment_refresh_skipped reason=invalid_segment_key"));
+			return true;
 		}
 
 		TArray<FVector> WorldPoints;
 		SampleSpline(PathSegment->GetSplineComponent(), WorldPoints);
-		bGeometryChanged |= WorldPoints.Num() > 1
+		const bool bGeometryChanged = WorldPoints.Num() > 1
 			? RouteSnapshot.UpdateSegment(SegmentKey, WorldPoints)
 			: RouteSnapshot.RemoveSegment(SegmentKey);
-	}
-	PendingPathSegmentRefreshes.Empty();
-
-	if (bGeometryChanged || bRouteUsageChanged || bNeedsRedraw)
-	{
-		bNeedsRedraw = true;
-		if (RenderTarget != nullptr && bRouteLayerVisible)
+		if (bGeometryChanged)
 		{
-			RedrawRouteLayer();
+			if (WorldPoints.Num() > 1)
+			{
+				ReindexSegment(SegmentKey);
+			}
+			else
+			{
+				RouteTileIndex.RemoveSegment(SegmentKey);
+			}
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+				TEXT("event=segment_refresh_applied segment=%s points=%d pendingDirtyTiles=%d"),
+				*SegmentKey,
+				WorldPoints.Num(),
+				RouteTileIndex.GetPendingDirtyTileCount());
 		}
+		else
+		{
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=segment_refresh_unchanged segment=%s points=%d"), *SegmentKey, WorldPoints.Num());
+		}
+		return true;
 	}
+	return false;
 }
 
-void UPathFinderRouteMapSubsystem::RedrawRouteLayer()
+void UPathFinderRouteMapSubsystem::RefreshAssignedRenderData(const TSet<FString>& DirtyRouteSegmentKeys)
 {
-	if (RenderTarget == nullptr || !bRouteLayerVisible)
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=assigned_render_refresh_started dirtyRouteSegments=%d"), DirtyRouteSegmentKeys.Num());
+	TMap<FString, TPair<FGuid, FGuid>> DirtyMapSegments;
+	for (const FString& RouteSegmentKey : DirtyRouteSegmentKeys)
 	{
+		FGuid FromNodeGuid;
+		FGuid ToNodeGuid;
+		if (ParseRouteCacheSegmentKey(RouteSegmentKey, FromNodeGuid, ToNodeGuid))
+		{
+			DirtyMapSegments.FindOrAdd(MakePathSegmentKey(FromNodeGuid, ToNodeGuid)) = TPair<FGuid, FGuid>(FromNodeGuid, ToNodeGuid);
+		}
+	}
+
+	const TMap<FString, FPathFinderPaintSample>& PaintSamplesByRouteSegmentKey = VehicleRouteCache.GetPaintSamplesBySegmentKey();
+	for (const TPair<FString, TPair<FGuid, FGuid>>& DirtyMapSegment : DirtyMapSegments)
+	{
+		const FString& MapSegmentKey = DirtyMapSegment.Key;
+		const FGuid& FromNodeGuid = DirtyMapSegment.Value.Key;
+		const FGuid& ToNodeGuid = DirtyMapSegment.Value.Value;
+		RenderAssignedSegmentKeys.Remove(MapSegmentKey);
+		RenderAssignedSamplesBySegmentKey.Remove(MapSegmentKey);
+
+		const FString ForwardRouteSegmentKey = FPathFinderVehicleRouteCache::MakeSegmentKey(FromNodeGuid, ToNodeGuid);
+		const FString ReverseRouteSegmentKey = FPathFinderVehicleRouteCache::MakeSegmentKey(ToNodeGuid, FromNodeGuid);
+		const FPathFinderPaintSample* ForwardSample = PaintSamplesByRouteSegmentKey.Find(ForwardRouteSegmentKey);
+		const FPathFinderPaintSample* ReverseSample = PaintSamplesByRouteSegmentKey.Find(ReverseRouteSegmentKey);
+		if (ForwardSample != nullptr)
+		{
+			RenderAssignedSegmentKeys.Add(MapSegmentKey);
+			RenderAssignedSamplesBySegmentKey.Add(MapSegmentKey, *ForwardSample);
+		}
+		if (ReverseSample != nullptr)
+		{
+			RenderAssignedSegmentKeys.Add(MapSegmentKey);
+			RenderAssignedSamplesBySegmentKey.Add(MapSegmentKey, *ReverseSample);
+		}
+		ReindexSegment(MapSegmentKey);
+	}
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=assigned_render_refresh_completed dirtyMapSegments=%d assignedSegments=%d pendingDirtyTiles=%d"),
+		DirtyMapSegments.Num(),
+		RenderAssignedSegmentKeys.Num(),
+		RouteTileIndex.GetPendingDirtyTileCount());
+}
+
+void UPathFinderRouteMapSubsystem::ReindexSegment(const FString& SegmentKey)
+{
+	const TArray<FVector>* WorldPoints = RouteSnapshot.GetWorldPointsBySegmentKey().Find(SegmentKey);
+	if (WorldPoints == nullptr)
+	{
+		RouteTileIndex.RemoveSegment(SegmentKey);
 		return;
 	}
 
-	UKismetRenderingLibrary::ClearRenderTarget2D(this, RenderTarget, FLinearColor::Transparent);
-	UCanvas* Canvas = nullptr;
-	FVector2D RenderTargetSize;
-	FDrawToRenderTargetContext DrawContext;
-	UKismetRenderingLibrary::BeginDrawCanvasToRenderTarget(this, RenderTarget, Canvas, RenderTargetSize, DrawContext);
-	if (Canvas != nullptr)
+	TArray<TArray<FVector2D>> ProjectedPolylines;
+	TArray<FVector2D>& ProjectedRoutePoints = ProjectedPolylines.AddDefaulted_GetRef();
+	ProjectedRoutePoints.Reserve(WorldPoints->Num());
+	for (const FVector& WorldPoint : *WorldPoints)
 	{
-		TSet<FString> AssignedSegmentKeys;
-		TMultiMap<FString, const FPathFinderPaintSample*> AssignedSamplesBySegmentKey;
-		for (const TPair<FString, FPathFinderPaintSample>& PaintSampleEntry : VehicleRouteCache.GetPaintSamplesBySegmentKey())
-		{
-			const FPathFinderPaintSample& PaintSample = PaintSampleEntry.Value;
-			const FString SegmentKey = MakePathSegmentKey(PaintSample.FromNodeGuid, PaintSample.ToNodeGuid);
-			AssignedSegmentKeys.Add(SegmentKey);
-			AssignedSamplesBySegmentKey.Add(SegmentKey, &PaintSample);
-		}
+		ProjectedRoutePoints.Add(FPathFinderRouteMapProjection::ProjectWorldPoint(WorldPoint));
+	}
 
-		for (const TPair<FString, TArray<FVector>>& RouteSegmentEntry : RouteSnapshot.GetWorldPointsBySegmentKey())
+	TArray<FPathFinderPaintSample> AssignedSamples;
+	RenderAssignedSamplesBySegmentKey.MultiFind(SegmentKey, AssignedSamples);
+	for (const FPathFinderPaintSample& AssignedSample : AssignedSamples)
+	{
+		TArray<FVector2D>& ProjectedAssignedPoints = ProjectedPolylines.AddDefaulted_GetRef();
+		ProjectedAssignedPoints.Reserve(AssignedSample.WorldPoints.Num());
+		for (const FVector& WorldPoint : AssignedSample.WorldPoints)
 		{
-			const TArray<FVector>& WorldPoints = RouteSegmentEntry.Value;
-			const bool bAssigned = AssignedSegmentKeys.Contains(RouteSegmentEntry.Key);
-			const FLinearColor SegmentColor = bNetworkUsageFilterEnabled
-				? (bAssigned ? PathFinderRouteLineFicsitOrange : PathFinderRouteLineUnusedGrey)
-				: (bAssigned ? PathFinderRouteLineAssignedBlue : PathFinderRouteLineFicsitOrange);
-			DrawRoutePolyline(
-				Canvas,
-				WorldPoints,
-				SegmentColor,
-				!bAssigned);
-
-			if (bAssigned)
-			{
-				TArray<const FPathFinderPaintSample*> AssignedSamples;
-				AssignedSamplesBySegmentKey.MultiFind(RouteSegmentEntry.Key, AssignedSamples);
-				for (const FPathFinderPaintSample* AssignedSample : AssignedSamples)
-				{
-					if (AssignedSample != nullptr)
-					{
-						DrawRoutePolyline(Canvas, AssignedSample->WorldPoints, SegmentColor, true);
-					}
-				}
-			}
+			ProjectedAssignedPoints.Add(FPathFinderRouteMapProjection::ProjectWorldPoint(WorldPoint));
 		}
 	}
-	UKismetRenderingLibrary::EndDrawCanvasToRenderTarget(this, DrawContext);
-	bNeedsRedraw = false;
+	RouteTileIndex.UpdateSegment(SegmentKey, ProjectedPolylines);
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=segment_reindexed segment=%s polylines=%d pendingDirtyTiles=%d"),
+		*SegmentKey,
+		ProjectedPolylines.Num(),
+		RouteTileIndex.GetPendingDirtyTileCount());
+}
+
+bool UPathFinderRouteMapSubsystem::ProcessOneInitializationTileClear()
+{
+	if (RenderTarget == nullptr || PendingInitializationTileClears.IsEmpty())
+	{
+		return false;
+	}
+
+	TSet<int32>::TIterator Iterator = PendingInitializationTileClears.CreateIterator();
+	const int32 TileIndex = *Iterator;
+	Iterator.RemoveCurrent();
+	if (!FPathFinderRouteMapRenderer::ClearTile(
+		this,
+		RenderTarget,
+		RouteTileIndex.GetTileRect(TileIndex),
+		FLinearColor::Transparent))
+	{
+		PendingInitializationTileClears.Add(TileIndex);
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=initialization_tile_clear_failed tile=%d"), TileIndex);
+		return false;
+	}
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=initialization_tile_cleared tile=%d remainingInitializationTiles=%d"),
+		TileIndex,
+		PendingInitializationTileClears.Num());
+
+	if (PendingInitializationTileClears.IsEmpty())
+	{
+		bRenderTargetAvailable = true;
+		OnAvailabilityChanged.Broadcast(true);
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=render_target_initialization_completed pendingDirtyTiles=%d"),
+			RouteTileIndex.GetPendingDirtyTileCount());
+	}
+	return true;
+}
+
+void UPathFinderRouteMapSubsystem::ResetActiveDirtyTile()
+{
+	ActiveDirtyTileSegmentKeys.Empty();
+	ActiveDirtyTileIndex = INDEX_NONE;
+	ActiveDirtyTileSegmentIndex = 0;
+	bActiveDirtyTileCleared = false;
+}
+
+bool UPathFinderRouteMapSubsystem::ProcessOneDirtyTileWorkItem()
+{
+	if (RenderTarget == nullptr || !bRouteLayerVisible)
+	{
+		return false;
+	}
+
+	if (ActiveDirtyTileIndex == INDEX_NONE)
+	{
+		if (!RouteTileIndex.ConsumeOneDirtyTile(ActiveDirtyTileIndex))
+		{
+			return false;
+		}
+		RouteTileIndex.GetSegmentKeysForTile(ActiveDirtyTileIndex, ActiveDirtyTileSegmentKeys);
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=tile_redraw_started tile=%d segments=%d pendingDirtyTiles=%d"),
+			ActiveDirtyTileIndex,
+			ActiveDirtyTileSegmentKeys.Num(),
+			RouteTileIndex.GetPendingDirtyTileCount());
+	}
+
+	const FIntRect TileRect = RouteTileIndex.GetTileRect(ActiveDirtyTileIndex);
+	if (!bActiveDirtyTileCleared)
+	{
+		if (!FPathFinderRouteMapRenderer::ClearTile(this, RenderTarget, TileRect, FLinearColor::Transparent))
+		{
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=tile_clear_failed tile=%d action=requeued"), ActiveDirtyTileIndex);
+			RouteTileIndex.MarkTileDirty(ActiveDirtyTileIndex);
+			ResetActiveDirtyTile();
+			return false;
+		}
+		bActiveDirtyTileCleared = true;
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=tile_cleared tile=%d"), ActiveDirtyTileIndex);
+		if (ActiveDirtyTileSegmentKeys.IsEmpty())
+		{
+			PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=tile_redraw_completed tile=%d segments=0"), ActiveDirtyTileIndex);
+			ResetActiveDirtyTile();
+		}
+		return true;
+	}
+
+	if (!FPathFinderRouteMapRenderer::DrawSegment(
+		this,
+		RenderTarget,
+		TileRect,
+		ActiveDirtyTileSegmentKeys[ActiveDirtyTileSegmentIndex],
+		RouteSnapshot,
+		RenderAssignedSegmentKeys,
+		RenderAssignedSamplesBySegmentKey))
+	{
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=segment_draw_failed tile=%d segment=%s action=requeued"),
+			ActiveDirtyTileIndex,
+			*ActiveDirtyTileSegmentKeys[ActiveDirtyTileSegmentIndex]);
+		RouteTileIndex.MarkTileDirty(ActiveDirtyTileIndex);
+		ResetActiveDirtyTile();
+		return false;
+	}
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=segment_drawn tile=%d segment=%s segmentIndex=%d segmentCount=%d"),
+		ActiveDirtyTileIndex,
+		*ActiveDirtyTileSegmentKeys[ActiveDirtyTileSegmentIndex],
+		ActiveDirtyTileSegmentIndex,
+		ActiveDirtyTileSegmentKeys.Num());
+
+	++ActiveDirtyTileSegmentIndex;
+	if (ActiveDirtyTileSegmentIndex >= ActiveDirtyTileSegmentKeys.Num())
+	{
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+			TEXT("event=tile_redraw_completed tile=%d segments=%d"),
+			ActiveDirtyTileIndex,
+			ActiveDirtyTileSegmentKeys.Num());
+		ResetActiveDirtyTile();
+	}
+	return true;
+}
+
+bool UPathFinderRouteMapSubsystem::ProcessOneDiagnosticTileClear()
+{
+	if (RenderTarget == nullptr || PendingDiagnosticTileClears.IsEmpty())
+	{
+		return false;
+	}
+
+	TMap<int32, FLinearColor>::TIterator Iterator = PendingDiagnosticTileClears.CreateIterator();
+	const int32 TileIndex = Iterator.Key();
+	const FLinearColor ClearColor = Iterator.Value();
+	Iterator.RemoveCurrent();
+	const bool bClearingActiveDirtyTile = ActiveDirtyTileIndex == TileIndex;
+	if (!FPathFinderRouteMapRenderer::ClearTile(
+		this,
+		RenderTarget,
+		RouteTileIndex.GetTileRect(TileIndex),
+		ClearColor))
+	{
+		PendingDiagnosticTileClears.Add(TileIndex, ClearColor);
+		PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(TEXT("event=diagnostic_tile_clear_failed tile=%d action=requeued"), TileIndex);
+		return false;
+	}
+	PATHFINDER_ROUTE_DRAWING_LOG_FORMAT(
+		TEXT("event=diagnostic_tile_cleared tile=%d interruptedActiveRedraw=%s remainingDiagnosticClears=%d"),
+		TileIndex,
+		bClearingActiveDirtyTile ? TEXT("true") : TEXT("false"),
+		PendingDiagnosticTileClears.Num());
+	if (bClearingActiveDirtyTile)
+	{
+		ResetActiveDirtyTile();
+	}
+	return true;
 }
 
 FVector2D UPathFinderRouteMapSubsystem::ProjectWorldPoint(const FVector& WorldPoint)
 {
-	return ProjectRouteWorldPoint(WorldPoint);
+	return FPathFinderRouteMapProjection::ProjectWorldPoint(WorldPoint);
 }
+
+#undef PATHFINDER_ROUTE_DRAWING_LOG_FORMAT
+#undef PATHFINDER_ROUTE_DRAWING_LOG_MESSAGE

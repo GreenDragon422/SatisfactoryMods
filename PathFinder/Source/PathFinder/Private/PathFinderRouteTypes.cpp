@@ -1,5 +1,7 @@
 #include "PathFinderRouteTypes.h"
 
+using namespace PathFinder::Routing;
+
 bool FPathFinderRouteLeg::IsValid() const
 {
 	return LegIndex != INDEX_NONE && FromNodeGuid.IsValid() && ToNodeGuid.IsValid();

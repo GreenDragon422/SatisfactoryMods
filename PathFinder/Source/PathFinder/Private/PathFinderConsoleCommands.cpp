@@ -1,17 +1,27 @@
 #include "PathFinderConsoleCommands.h"
 
+using namespace PathFinder::Console;
+using namespace PathFinder::RouteMap;
+using namespace PathFinder::RouteOverlay;
+using namespace PathFinder::Routing;
+using namespace PathFinder::Vehicle;
+
 #include "Blueprint/UserWidget.h"
+#include "Buildables/FGBuildableDockingStation.h"
 #include "Components/LineBatchComponent.h"
 #include "Components/PanelWidget.h"
 #include "Components/SceneComponent.h"
 #include "Components/SplineComponent.h"
 #include "Components/SplineMeshComponent.h"
+#include "Engine/CanvasRenderTarget2D.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/StaticMesh.h"
 #include "EngineUtils.h"
 #include "Engine/World.h"
 #include "FGCharacterPlayer.h"
+#include "FGActorRepresentation.h"
+#include "FGActorRepresentationManager.h"
 #include "FGInventoryComponent.h"
 #include "FGInventoryComponentEquipment.h"
 #include "FGPlayerController.h"
@@ -20,32 +30,77 @@
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformTime.h"
+#include "Kismet/KismetRenderingLibrary.h"
+#include "Misc/FileHelper.h"
 #include "Misc/OutputDevice.h"
+#include "Misc/Paths.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
 #include "PathFinderControlTool.h"
 #include "PathFinderControlToolDescriptor.h"
 #include "PathFinderInputTrace.h"
+#include "PathFinderRouteMaintenanceDiagnostics.h"
 #include "PathFinderRouteMapLayerWidget.h"
 #include "PathFinderRouteMapSubsystem.h"
 #include "PathFinderRouteMapToggleWidget.h"
 #include "PathFinderRouteTypes.h"
 #include "PathFinderTraceService.h"
+#include "PathFinderTracingMembership.h"
+#include "PathFinderTracingVehicleJob.h"
 #include "PathFinderVehicleContext.h"
+#include "PathFinderVehicleLocatorComponent.h"
+#include "UI/FGGameUI.h"
 #include "Resources/FGItemDescriptor.h"
 #include "Resources/FGEquipmentDescriptor.h"
 #include "WheeledVehicles/FGDockingStationIdentifier.h"
 #include "WheeledVehicles/FGVehiclePathNode.h"
 #include "WheeledVehicles/FGVehiclePathSegment.h"
+#include "FGSignificanceInterface.h"
 #include "WheeledVehicles/FGVehicleSubsystem.h"
 #include "WheeledVehicles/FGWheeledVehicle.h"
 #include "WheeledVehicles/FGWheeledVehicleIdentifier.h"
 #include "UObject/UObjectIterator.h"
+#include "Widgets/SWidget.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogPathFinder, Log, All);
 
 namespace
 {
+	TWeakObjectPtr<UWorld> LocatorFixtureWorld;
+	TWeakObjectPtr<AFGBuildableDockingStation> LocatorFixtureStations[2];
+	TWeakObjectPtr<AFGWheeledVehicle> LocatorFixtureVehicles[3];
+	bool bLocatorFixtureSpawnAttempted = false;
+}
+
+namespace PathFinder::ConsoleCommands
+{
+	int32 FindCachedSlateChildIndex(UPanelWidget* ParentWidget, UWidget* ChildWidget)
+	{
+		if (ParentWidget == nullptr || ChildWidget == nullptr)
+		{
+			return INDEX_NONE;
+		}
+
+		TSharedPtr<SWidget> ParentSlateWidget = ParentWidget->GetCachedWidget();
+		TSharedPtr<SWidget> ChildSlateWidget = ChildWidget->GetCachedWidget();
+		if (!ParentSlateWidget.IsValid() || !ChildSlateWidget.IsValid())
+		{
+			return INDEX_NONE;
+		}
+
+		FChildren* SlateChildren = ParentSlateWidget->GetChildren();
+		for (int32 ChildIndex = 0; SlateChildren != nullptr && ChildIndex < SlateChildren->Num(); ++ChildIndex)
+		{
+			if (&SlateChildren->GetChildAt(ChildIndex).Get() == ChildSlateWidget.Get())
+			{
+				return ChildIndex;
+			}
+		}
+		return INDEX_NONE;
+	}
+
 	FString FormatPathFinderVector(const FVector& Location)
 	{
 		return FString::Printf(TEXT("X=%.1f Y=%.1f Z=%.1f"), Location.X, Location.Y, Location.Z);
@@ -209,6 +264,80 @@ namespace
 		}
 
 		return false;
+	}
+
+	bool TryParseRouteMapClearColor(const FString& Value, FLinearColor& ClearColor)
+	{
+		if (Value.Equals(TEXT("transparent"), ESearchCase::IgnoreCase))
+		{
+			ClearColor = FLinearColor::Transparent;
+			return true;
+		}
+		if (Value.Equals(TEXT("black"), ESearchCase::IgnoreCase))
+		{
+			ClearColor = FLinearColor::Black;
+			return true;
+		}
+		if (Value.Equals(TEXT("magenta"), ESearchCase::IgnoreCase))
+		{
+			ClearColor = FLinearColor(1.0f, 0.0f, 1.0f, 1.0f);
+			return true;
+		}
+		return false;
+	}
+
+	UPathFinderRouteMapSubsystem* ResolveRouteMapSubsystem(UWorld* World)
+	{
+		UGameInstance* GameInstance = World != nullptr ? World->GetGameInstance() : nullptr;
+		return GameInstance != nullptr ? GameInstance->GetSubsystem<UPathFinderRouteMapSubsystem>() : nullptr;
+	}
+
+	bool TryParseRouteMapTileCoordinates(
+		const TArray<FString>& Args,
+		const int32 CoordinateOffset,
+		UPathFinderRouteMapSubsystem* RouteMapSubsystem,
+		int32& TileX,
+		int32& TileY,
+		int32& TileIndex)
+	{
+		if (RouteMapSubsystem == nullptr ||
+			Args.Num() <= CoordinateOffset + 1 ||
+			!LexTryParseString(TileX, *Args[CoordinateOffset]) ||
+			!LexTryParseString(TileY, *Args[CoordinateOffset + 1]))
+		{
+			return false;
+		}
+
+		const int32 TileCountPerAxis = RouteMapSubsystem->GetTileCountPerAxis();
+		if (TileX < 0 || TileX >= TileCountPerAxis || TileY < 0 || TileY >= TileCountPerAxis)
+		{
+			return false;
+		}
+		TileIndex = TileY * TileCountPerAxis + TileX;
+		return true;
+	}
+
+	bool ReadRouteMapPixel(UCanvasRenderTarget2D* RenderTarget, const FIntPoint& PixelPosition, FColor& PixelColor)
+	{
+		FTextureRenderTargetResource* RenderTargetResource = RenderTarget != nullptr
+			? RenderTarget->GameThread_GetRenderTargetResource()
+			: nullptr;
+		if (RenderTargetResource == nullptr)
+		{
+			return false;
+		}
+
+		TArray<FColor> PixelData;
+		const bool bReadSucceeded = RenderTargetResource->ReadPixels(
+			PixelData,
+			FReadSurfaceDataFlags(RCM_UNorm),
+			FIntRect(PixelPosition, PixelPosition + FIntPoint(1, 1)));
+		if (!bReadSucceeded || PixelData.Num() != 1)
+		{
+			return false;
+		}
+		PixelColor = PixelData[0];
+		return true;
 	}
 
 	const FLinearColor PathFinderNetworkAssignedColor = FLinearColor::FromSRGBColor(FColor(242, 101, 17, 235));
@@ -684,10 +813,24 @@ namespace
 	}
 }
 
+using namespace PathFinder::ConsoleCommands;
+
 void FPathFinderConsoleCommands::Register()
 {
 	IConsoleManager& ConsoleManager = IConsoleManager::Get();
 	InputTrace = MakeUnique<FPathFinderInputTrace>();
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteHover"),
+		TEXT("Read-only route-hover diagnostics: on, off, snapshot, or call <state|evaluate|candidates|preview>."),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::RouteHoverWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.LocatorFixture"),
+		TEXT("Disposable Level_WiremodTutorial only: spawn, status, assign, aimA, aimB, move."),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::LocatorFixtureWithOutput),
+		ECVF_Default));
 
 	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
 		TEXT("PathFinder.Help"),
@@ -780,6 +923,66 @@ void FPathFinderConsoleCommands::Register()
 		ECVF_Default));
 
 	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapAlphaStatus"),
+		TEXT("Sample route-map render-target pixels and report their alpha values."),
+		FConsoleCommandWithOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::ShowRouteMapAlphaStatusWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapTileStatus"),
+		TEXT("Report one route-map tile. Usage: PathFinder.RouteMapTileStatus <tileX> <tileY>"),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::ShowRouteMapTileStatusWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapVisibility"),
+		TEXT("Set route-map visibility. Usage: PathFinder.RouteMapVisibility <on|off|toggle>"),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::SetRouteMapVisibilityWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapLayerOpacity"),
+		TEXT("Set PathFinder route-layer opacity. Usage: PathFinder.RouteMapLayerOpacity <0..1>"),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::SetRouteMapLayerOpacityWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapLayerOrder"),
+		TEXT("Place only the PathFinder route layer relative to the vanilla map. Usage: PathFinder.RouteMapLayerOrder <above-map|below-map|top>"),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::SetRouteMapLayerOrderWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapClear"),
+		TEXT("Diagnostic render-target clear. Usage: PathFinder.RouteMapClear <transparent|black|magenta>"),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::ClearRouteMapWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapClearTile"),
+		TEXT("Budgeted clear of one route-map tile. Usage: PathFinder.RouteMapClearTile <tileX> <tileY> <transparent|black|magenta>"),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::ClearRouteMapTileWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapClearUnoccupied"),
+		TEXT("Budgeted clear of route-map tiles with no route geometry. Usage: PathFinder.RouteMapClearUnoccupied <transparent|black|magenta>"),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::ClearUnoccupiedRouteMapTilesWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapRedrawOccupied"),
+		TEXT("Enqueue every occupied route-map tile for the normal budgeted redraw worker."),
+		FConsoleCommandWithOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::RedrawOccupiedRouteMapTilesWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
+		TEXT("PathFinder.RouteMapRedrawTile"),
+		TEXT("Enqueue one route-map tile for the normal budgeted redraw worker. Usage: PathFinder.RouteMapRedrawTile <tileX> <tileY>"),
+		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::RedrawRouteMapTileWithOutput),
+		ECVF_Default));
+
+	RegisterCommand(ConsoleManager.RegisterConsoleCommand(
 		TEXT("PathFinder.Clear"),
 		TEXT("Clear PathFinder debug state."),
 		FConsoleCommandWithOutputDeviceDelegate::CreateRaw(this, &FPathFinderConsoleCommands::ClearWithOutput),
@@ -788,12 +991,45 @@ void FPathFinderConsoleCommands::Register()
 	UE_LOG(LogPathFinder, Log, TEXT("PathFinder console commands registered."));
 }
 
+FPathFinderConsoleCommands::FPathFinderConsoleCommands()
+	: VehicleTracingRouteCache(MakeUnique<FPathFinderTracingMembership>())
+{
+}
+
+FPathFinderConsoleCommands::~FPathFinderConsoleCommands()
+{
+	ClearVehicleTracingMembership();
+}
+
+void FPathFinderConsoleCommands::ClearVehicleTracingMembership()
+{
+	VehicleTracingActiveJob.Reset();
+	VehicleTracingActiveJobKey.Reset();
+	VehicleTracingPendingRemovals.Empty();
+	VehicleTracingRemovedVehicleKeys.Empty();
+	VehicleTracingSnapshotCursor = 0;
+	VehicleTracingSnapshotExpectedCount = INDEX_NONE;
+	bVehicleTracingSnapshotComplete = false;
+	VehicleTracingRouteCache->Clear();
+}
+
 void FPathFinderConsoleCommands::Unregister()
 {
 	IConsoleManager& ConsoleManager = IConsoleManager::Get();
 
 	StopStationVehicleTracker();
 	StopVehicleTracing();
+	// StopVehicleTracing can schedule removal work using a raw delegate to this
+	// object.  Module shutdown cannot leave that delegate alive after destruction.
+	if (VehicleTracingTickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(VehicleTracingTickerHandle);
+		VehicleTracingTickerHandle.Reset();
+	}
+	while (RouteOverlayRenderer.HasPendingRemovalWork())
+	{
+		RouteOverlayRenderer.ProcessPendingRemovalWork(2.0);
+	}
 
 	for (IConsoleObject* ConsoleObject : RegisteredCommands)
 	{
@@ -806,6 +1042,155 @@ void FPathFinderConsoleCommands::Unregister()
 	RegisteredCommands.Empty();
 	InputTrace.Reset();
 	UE_LOG(LogPathFinder, Log, TEXT("PathFinder console commands unregistered."));
+}
+
+void FPathFinderConsoleCommands::LocatorFixtureWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	UWorld* World = ResolveWorld();
+	APlayerController* Controller = World ? World->GetFirstPlayerController() : nullptr;
+	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+	if (!World || !Controller || !Pawn || !Controller->IsLocalController() || !Pawn->HasAuthority()
+		|| !World->GetMapName().EndsWith(TEXT("Level_WiremodTutorial")))
+	{
+		Output.Logf(TEXT("LocatorFixture: requires a local authority player in Level_WiremodTutorial."));
+		return;
+	}
+	if (LocatorFixtureWorld.Get() != World)
+	{
+		LocatorFixtureWorld = World;
+		bLocatorFixtureSpawnAttempted = false;
+		for (auto& Station : LocatorFixtureStations) Station.Reset();
+		for (auto& Vehicle : LocatorFixtureVehicles) Vehicle.Reset();
+	}
+	if (Args.Num() != 1)
+	{
+		Output.Logf(TEXT("LocatorFixture: use spawn, status, assign, aimA, aimB, or move. Reload without saving to clean up."));
+		return;
+	}
+	const FString& Action = Args[0];
+	if (Action.Equals(TEXT("spawn"), ESearchCase::IgnoreCase))
+	{
+		if (bLocatorFixtureSpawnAttempted)
+		{
+			Output.Logf(TEXT("LocatorFixture: spawn already attempted; reload without saving before retrying."));
+			return;
+		}
+		UClass* StationClass = LoadClass<AFGBuildableDockingStation>(nullptr, TEXT("/Game/FactoryGame/Buildable/Factory/TruckStation/Build_TruckStation.Build_TruckStation_C"));
+		UClass* VehicleClass = LoadClass<AFGWheeledVehicle>(nullptr, TEXT("/Game/FactoryGame/Buildable/Vehicle/Tractor/BP_Tractor.BP_Tractor_C"));
+		if (!StationClass || !VehicleClass)
+		{
+			Output.Logf(TEXT("LocatorFixture: failed to load native fixture classes."));
+			return;
+		}
+		bLocatorFixtureSpawnAttempted = true;
+		const FVector Origin = Pawn->GetActorLocation();
+		const FRotator Yaw(0, Controller->GetControlRotation().Yaw, 0);
+		const FVector Forward = Yaw.Vector();
+		const FVector Right = FRotationMatrix(Yaw).GetUnitAxis(EAxis::Y);
+		FActorSpawnParameters SpawnParameters;
+		SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		LocatorFixtureStations[0] = World->SpawnActor<AFGBuildableDockingStation>(StationClass, Origin + Forward * 2000, Yaw, SpawnParameters);
+		LocatorFixtureStations[1] = World->SpawnActor<AFGBuildableDockingStation>(StationClass, Origin + Forward * 2000 + Right * 2500, Yaw, SpawnParameters);
+		for (int32 Index = 0; Index < 3; ++Index)
+		{
+			LocatorFixtureVehicles[Index] = World->SpawnActor<AFGWheeledVehicle>(VehicleClass, Origin + Forward * 4000 + Right * (Index - 1) * 1200 + FVector(0, 0, 200), Yaw, SpawnParameters);
+		}
+		Output.Logf(TEXT("LocatorFixture: spawn attempted; run status on a later frame. Reload without saving for cleanup."));
+		return;
+	}
+	if (!bLocatorFixtureSpawnAttempted)
+	{
+		Output.Logf(TEXT("LocatorFixture: no fixture; run spawn first."));
+		return;
+	}
+	if (Action.Equals(TEXT("aimA"), ESearchCase::IgnoreCase) || Action.Equals(TEXT("aimB"), ESearchCase::IgnoreCase))
+	{
+		const int32 Index = Action.Equals(TEXT("aimA"), ESearchCase::IgnoreCase) ? 0 : 1;
+		AFGBuildableDockingStation* Station = LocatorFixtureStations[Index].Get();
+		if (!IsValid(Station)) { Output.Logf(TEXT("LocatorFixture: station missing.")); return; }
+		FVector Eye; FRotator Rotation;
+		Controller->GetPlayerViewPoint(Eye, Rotation);
+		Controller->SetControlRotation((Station->GetActorLocation() - Eye).Rotation());
+		Output.Logf(TEXT("LocatorFixture: aimed at station %d at %s; confirm actual tool trace."), Index, *Station->GetActorLocation().ToString());
+		return;
+	}
+	if (Action.Equals(TEXT("move"), ESearchCase::IgnoreCase))
+	{
+		AFGWheeledVehicle* Vehicle = LocatorFixtureVehicles[0].Get();
+		if (!IsValid(Vehicle)) { Output.Logf(TEXT("LocatorFixture: vehicle missing.")); return; }
+		const FVector Target = Vehicle->GetActorLocation() + FVector(0, 1000, 0);
+		const bool bMoved = Vehicle->SetActorLocation(Target, false, nullptr, ETeleportType::TeleportPhysics);
+		Output.Logf(TEXT("LocatorFixture: teleport %s; vehicle now %s."), bMoved ? TEXT("succeeded") : TEXT("failed"), *Vehicle->GetActorLocation().ToString());
+		return;
+	}
+	if (!Action.Equals(TEXT("status"), ESearchCase::IgnoreCase) && !Action.Equals(TEXT("assign"), ESearchCase::IgnoreCase))
+	{
+		Output.Logf(TEXT("LocatorFixture: unknown action."));
+		return;
+	}
+	if (Action.Equals(TEXT("status"), ESearchCase::IgnoreCase))
+	{
+		if (const UPathFinderVehicleLocatorComponent* Locator = UPathFinderVehicleLocatorComponent::Find(Controller)) Locator->WriteDiagnostics(Output);
+		else Output.Logf(TEXT("Locator: component missing"));
+		AFGCharacterPlayer* Character = Cast<AFGCharacterPlayer>(Pawn);
+		APathFinderControlTool* Tool = Character ? Cast<APathFinderControlTool>(Character->GetEquipmentInSlot(EEquipmentSlot::ES_ARMS)) : nullptr;
+		AController* ToolController = IsValid(Tool) ? Tool->GetInstigatorController() : nullptr;
+		Output.Logf(TEXT("Locator trace: tool=%s instigatorController=%s local=%d sameController=%d"), *GetNameSafe(Tool), *GetNameSafe(ToolController),
+			IsValid(ToolController) && ToolController->IsLocalController(), ToolController == Controller);
+		AFGPlayerController* ToolPlayerController = Cast<AFGPlayerController>(ToolController);
+		if (IsValid(Tool) && IsValid(ToolPlayerController))
+		{
+			FVector ViewLocation; FRotator ViewRotation;
+			ToolPlayerController->GetPlayerViewPoint(ViewLocation, ViewRotation);
+			FHitResult Hit;
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(PathFinderReplaceStationAim), true);
+			Params.AddIgnoredActor(Tool);
+			Params.AddIgnoredActor(ToolPlayerController->GetPawn());
+			const bool bHit = World->LineTraceSingleByChannel(Hit, ViewLocation, ViewLocation + ViewRotation.Vector() * 20000.0, ECC_Visibility, Params);
+			AActor* HitActor = bHit ? Hit.GetActor() : nullptr;
+			Output.Logf(TEXT("Locator trace: hit=%d actor=%s class=%s location=%s"), bHit, *GetNameSafe(HitActor),
+				*GetNameSafe(IsValid(HitActor) ? HitActor->GetClass() : nullptr), *Hit.ImpactPoint.ToString());
+		}
+	}
+	AFGVehicleSubsystem* Subsystem = AFGVehicleSubsystem::Get(World);
+	AFGActorRepresentationManager* RepresentationManager = AFGActorRepresentationManager::Get(World);
+	bool bReady = IsValid(Subsystem);
+	FGuid StationGuids[2];
+	AFGWheeledVehicleIdentifier* Identifiers[3] = {};
+	for (int32 Index = 0; Index < 2; ++Index)
+	{
+		AFGBuildableDockingStation* Station = LocatorFixtureStations[Index].Get();
+		AFGDockingStationIdentifier* Id = IsValid(Station) ? Station->GetStationIdentifier() : nullptr;
+		AFGVehiclePathNode* Node = IsValid(Station) ? Station->GetDockingPathNode() : nullptr;
+		if (IsValid(Id)) StationGuids[Index] = Id->GetPathNodeGUID();
+		const bool bStationReady = IsValid(Id) && IsValid(Node) && StationGuids[Index].IsValid()
+			&& Node->GetPathNodeGUID() == StationGuids[Index] && IsValid(Subsystem)
+			&& Subsystem->FindDockingStationIdentifierForPathNodeGuid(StationGuids[Index]) == Id;
+		bReady &= bStationReady;
+		Output.Logf(TEXT("LocatorFixture station %d: actor=%s id=%s node=%s guid=%s ready=%d"), Index, *GetNameSafe(Station), *GetNameSafe(Id), *GetNameSafe(Node), *StationGuids[Index].ToString(), bStationReady);
+	}
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		AFGWheeledVehicle* Vehicle = LocatorFixtureVehicles[Index].Get();
+		Identifiers[Index] = IsValid(Vehicle) ? Vehicle->GetVehicleIdentifier() : nullptr;
+		AFGWheeledVehicleIdentifier* Id = Identifiers[Index];
+		const bool bVehicleReady = IsValid(Id) && Id->GetOwnerVehicle() == Vehicle && IsValid(Subsystem) && Subsystem->GetAllVehicles().Contains(Id);
+		bReady &= bVehicleReady;
+		Output.Logf(TEXT("LocatorFixture vehicle %d: actor=%s id=%s ready=%d representation=%d routeCount=%d matchesA=%d matchesB=%d position=%s identifierPosition=%s"), Index, *GetNameSafe(Vehicle), *GetNameSafe(Id), bVehicleReady,
+			IsValid(RepresentationManager) && IsValid(Id) && IsValid(RepresentationManager->FindActorRepresentation(Id)), IsValid(Id) ? Id->GetVehicleRoute().Num() : 0,
+			IsValid(Id) && StationGuids[0].IsValid() && Id->GetVehicleRoute().Contains(StationGuids[0]), IsValid(Id) && StationGuids[1].IsValid() && Id->GetVehicleRoute().Contains(StationGuids[1]),
+			IsValid(Vehicle) ? *Vehicle->GetActorLocation().ToString() : TEXT("missing"), IsValid(Id) ? *Id->GetRealActorLocation().ToString() : TEXT("missing"));
+	}
+	bReady &= StationGuids[0] != StationGuids[1] && Identifiers[0] != Identifiers[1] && Identifiers[0] != Identifiers[2] && Identifiers[1] != Identifiers[2];
+	if (!bReady) { Output.Logf(TEXT("LocatorFixture: not ready; no route changes made by this invocation. Retry status or reload without saving.")); return; }
+	if (Action.Equals(TEXT("assign"), ESearchCase::IgnoreCase))
+	{
+		Identifiers[0]->SetVehicleRoute({StationGuids[0]});
+		Identifiers[1]->SetVehicleRoute({StationGuids[0]});
+		Identifiers[2]->SetVehicleRoute({StationGuids[1]});
+		Output.Logf(TEXT("LocatorFixture: requested routes A, A, B; run status to verify stored routes."));
+	}
+	else Output.Logf(TEXT("LocatorFixture: ready for assign."));
 }
 
 UWorld* FPathFinderConsoleCommands::ResolveWorld() const
@@ -835,6 +1220,52 @@ void FPathFinderConsoleCommands::RegisterCommand(IConsoleObject* ConsoleObject)
 	}
 }
 
+void FPathFinderConsoleCommands::RouteHoverWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	const FString Action = Args.Num() > 0 ? Args[0].ToLower() : FString();
+	const FString Method = Args.Num() == 2 ? Args[1].ToLower() : FString();
+	const bool bCall = Action == TEXT("call") && (Method == TEXT("state") || Method == TEXT("evaluate") || Method == TEXT("candidates") || Method == TEXT("preview"));
+	if (!bCall && (Args.Num() != 1 || (Action != TEXT("snapshot") && Action != TEXT("on") && Action != TEXT("off"))))
+	{
+		Output.Logf(TEXT("Usage: PathFinder.RouteHover <on|off|snapshot|call <state|evaluate|candidates|preview>>"));
+		return;
+	}
+	if (Action == TEXT("on") || Action == TEXT("off"))
+	{
+		if (Action == TEXT("on")) FPathFinderRouteMaintenanceDiagnostics::BeginHoverCapture();
+		APathFinderControlTool::SetHoverDiagnosticsEnabled(Action == TEXT("on"));
+		const FString Marker = FString::Printf(TEXT("[RouteHover] action=%s"), *Action);
+		FPathFinderRouteMaintenanceDiagnostics::RecordClickLine(Marker);
+		Output.Logf(TEXT("RouteHover: %s; log=%s; failures appear in the game log"), *Action, *FPathFinderRouteMaintenanceDiagnostics::GetHoverLogPath());
+	}
+	UWorld* World = ResolveWorld();
+	APlayerController* Controller = World != nullptr ? World->GetFirstPlayerController() : nullptr;
+	AFGCharacterPlayer* Character = Controller != nullptr ? Cast<AFGCharacterPlayer>(Controller->GetPawn()) : nullptr;
+	APathFinderControlTool* Tool = Character != nullptr ? Cast<APathFinderControlTool>(Character->GetEquipmentInSlot(EEquipmentSlot::ES_ARMS)) : nullptr;
+	if ((Action == TEXT("snapshot") || bCall) && !APathFinderControlTool::IsHoverDiagnosticsEnabled()) FPathFinderRouteMaintenanceDiagnostics::BeginHoverCapture();
+	if (bCall)
+	{
+		const FString Begin = FString::Printf(TEXT("[RouteHover] call method=%s begin log=%s"), *Method, *FPathFinderRouteMaintenanceDiagnostics::GetHoverLogPath());
+		Output.Logf(TEXT("%s"), *Begin);
+		FPathFinderRouteMaintenanceDiagnostics::RecordClickLine(Begin);
+	}
+	const FString State = FString::Printf(TEXT("[RouteHover] action=%s enabled=%d world=%s controller=%s character=%s tool=%s log=%s"),
+		*Action, APathFinderControlTool::IsHoverDiagnosticsEnabled(), *GetNameSafe(World), *GetNameSafe(Controller), *GetNameSafe(Character), *GetNameSafe(Tool), *FPathFinderRouteMaintenanceDiagnostics::GetHoverLogPath());
+	Output.Logf(TEXT("%s"), *State);
+	FPathFinderRouteMaintenanceDiagnostics::RecordClickLine(State);
+	if (bCall)
+	{
+		const bool bSucceeded = IsValid(Tool) && Tool->WriteHoverProbe(Method, Output);
+		const FString End = FString::Printf(TEXT("[RouteHover] call method=%s end invocation=%s%s"), *Method, bSucceeded ? TEXT("completed") : TEXT("unavailable"), IsValid(Tool) ? TEXT("") : TEXT(" (equipped Route Dial unavailable; inspect world/controller/character/tool above)"));
+		Output.Logf(TEXT("%s"), *End);
+		FPathFinderRouteMaintenanceDiagnostics::RecordClickLine(End);
+	}
+	else if (IsValid(Tool))
+	{
+		Tool->WriteHoverSnapshot(Output);
+	}
+}
+
 void FPathFinderConsoleCommands::Help() const
 {
 	HelpInternal(nullptr);
@@ -851,6 +1282,7 @@ void FPathFinderConsoleCommands::HelpInternal(FOutputDevice* Output) const
 	{
 		TEXT("PathFinder commands:"),
 		TEXT("  PathFinder.Help"),
+		TEXT("  PathFinder.RouteHover <on|off|snapshot|call <state|evaluate|candidates|preview>>"),
 		TEXT("  PathFinder.GiveControlTool"),
 		TEXT("  PathFinder.TriggerControlToolSecondary"),
 		TEXT("  PathFinder.ShowVehicleContext"),
@@ -863,6 +1295,16 @@ void FPathFinderConsoleCommands::HelpInternal(FOutputDevice* Output) const
 		TEXT("  PathFinder.InputTrace <0|1>"),
 		TEXT("  PathFinder.ToggleMap"),
 		TEXT("  PathFinder.RouteMapStatus"),
+		TEXT("  PathFinder.RouteMapAlphaStatus"),
+		TEXT("  PathFinder.RouteMapTileStatus <tileX> <tileY>"),
+		TEXT("  PathFinder.RouteMapVisibility <on|off|toggle>"),
+		TEXT("  PathFinder.RouteMapLayerOpacity <0..1>"),
+		TEXT("  PathFinder.RouteMapLayerOrder <above-map|below-map|top>"),
+		TEXT("  PathFinder.RouteMapClear <transparent|black|magenta>"),
+		TEXT("  PathFinder.RouteMapClearTile <tileX> <tileY> <transparent|black|magenta>"),
+		TEXT("  PathFinder.RouteMapClearUnoccupied <transparent|black|magenta>"),
+		TEXT("  PathFinder.RouteMapRedrawTile <tileX> <tileY>"),
+		TEXT("  PathFinder.RouteMapRedrawOccupied"),
 		TEXT("  PathFinder.Clear")
 	};
 
@@ -1552,6 +1994,153 @@ void FPathFinderConsoleCommands::SetVehicleTracingWithOutput(const TArray<FStrin
 	SetVehicleTracingInternal(Args, &Output);
 }
 
+void FPathFinderConsoleCommands::SetVehicleTracingMode(const EPathFinderVehicleTracingMode Mode, UWorld* World)
+{
+	ApplyVehicleTracingMode(Mode, nullptr, World);
+}
+
+bool FPathFinderConsoleCommands::SetNetworkTrafficUnlimitedRange(const bool bUnlimited, UWorld* World)
+{
+	APlayerController* Player = World != nullptr ? World->GetFirstPlayerController() : nullptr;
+	if (!bNetworkTrafficTracingEnabled || World == nullptr || VehicleTracingBoundWorld.Get() != World
+		|| Player == nullptr || Player->GetPawn() == nullptr || AFGVehicleSubsystem::Get(World) == nullptr) return false;
+	if (bNetworkTrafficUnlimitedRange != bUnlimited)
+	{
+		bNetworkTrafficUnlimitedRange = bUnlimited;
+		RouteOverlayRenderer.SetUnlimitedRange(bUnlimited);
+		ResetVehicleTracingRenderWork();
+		bVehicleTracingRenderSnapshotComplete = false;
+		NextVehicleTracingRefreshSeconds = 0.0;
+	}
+	return true;
+}
+
+void FPathFinderConsoleCommands::NotifyVehicleRouteChanged(AFGWheeledVehicleIdentifier* VehicleIdentifier)
+{
+	if (!bVehicleTracingEnabled || VehicleIdentifier == nullptr)
+	{
+		return;
+	}
+
+	UWorld* World = VehicleIdentifier->GetWorld();
+	if (World == nullptr || VehicleTracingBoundWorld.Get() != World || VehicleTracingWorld.Get() != World)
+	{
+		return;
+	}
+
+	VehicleTracingPendingVehicleRefreshes.Add(VehicleIdentifier);
+	if (VehicleTracingActiveJob && VehicleTracingActiveJobKey.IsSet()
+		&& VehicleTracingActiveJobKey.GetValue() == TObjectKey<AFGWheeledVehicleIdentifier>(VehicleIdentifier))
+	{
+		VehicleTracingActiveJob->Cancel();
+	}
+	bVehicleTracingRenderSnapshotComplete = false;
+}
+
+void FPathFinderConsoleCommands::NotifyVehicleRemoved(AFGWheeledVehicleIdentifier* VehicleIdentifier)
+{
+	if (!bVehicleTracingEnabled || VehicleIdentifier == nullptr || VehicleIdentifier->GetWorld() == nullptr
+		|| VehicleIdentifier->GetWorld() != VehicleTracingBoundWorld.Get())
+	{
+		return;
+	}
+	const FString PreviousSegment = VehicleTracingSegmentOccupancy.GetVehicleSegment(VehicleIdentifier);
+	VehicleTracingSegmentOccupancy.RemoveVehicle(VehicleIdentifier);
+	VehicleTracingLoadHistory.SetSegmentCount(PreviousSegment, VehicleTracingSegmentOccupancy.GetVehicleCount(PreviousSegment));
+	if (VehicleIdentifier != nullptr)
+	{
+		VehicleTracingPendingVehicleRefreshes.Remove(VehicleIdentifier);
+		const TObjectKey<AFGWheeledVehicleIdentifier> Key(VehicleIdentifier);
+		VehicleTracingPendingRemovals.Add(Key);
+		VehicleTracingRemovedVehicleKeys.Add(Key);
+		if (VehicleTracingActiveJob && VehicleTracingActiveJobKey.IsSet() && VehicleTracingActiveJobKey.GetValue() == Key)
+		{
+			VehicleTracingActiveJob->Cancel();
+		}
+		ScheduleVehicleTracingRouteRebuild();
+	}
+}
+
+void FPathFinderConsoleCommands::NotifyVehiclePathSegmentChanged(AFGVehiclePathSegment* SegmentActor)
+{
+	if (!bVehicleTracingEnabled || SegmentActor == nullptr)
+	{
+		return;
+	}
+
+	UWorld* World = SegmentActor->GetWorld();
+	if (World == nullptr || VehicleTracingBoundWorld.Get() != World || VehicleTracingWorld.Get() != World)
+	{
+		return;
+	}
+
+	RouteOverlayRenderer.InvalidateVehiclePathSegment(SegmentActor);
+	ScheduleVehicleTracingRouteRebuild();
+}
+
+void FPathFinderConsoleCommands::NotifyVehiclePathSegmentRemoved(AFGVehiclePathSegment* SegmentActor)
+{
+	if (!bVehicleTracingEnabled || SegmentActor == nullptr)
+	{
+		return;
+	}
+
+	UWorld* World = SegmentActor->GetWorld();
+	if (World == nullptr || VehicleTracingBoundWorld.Get() != World || VehicleTracingWorld.Get() != World)
+	{
+		return;
+	}
+
+	RouteOverlayRenderer.RemoveVehiclePathSegment(SegmentActor);
+	ScheduleVehicleTracingRouteRebuild();
+}
+
+void FPathFinderConsoleCommands::NotifyVehicleSegmentChanged(
+	AFGWheeledVehicleIdentifier* VehicleIdentifier,
+	const FGuid& FromPathNodeGuid,
+	const FGuid& ToPathNodeGuid)
+{
+	if (!bVehicleTracingEnabled || bNetworkUsageTracingEnabled)
+	{
+		return;
+	}
+	if (VehicleIdentifier == nullptr)
+	{
+		return;
+	}
+
+	UWorld* World = VehicleIdentifier->GetWorld();
+	if (World == nullptr || VehicleTracingBoundWorld.Get() != World)
+	{
+		return;
+	}
+	if (VehicleTracingWorld.Get() != World)
+	{
+		VehicleTracingLoadHistory.Clear();
+		ClearVehicleTracingMembership();
+		VehicleTracingSegmentOccupancy.Clear();
+		VehicleTracingWorld = World;
+		bVehicleTracingRouteMembershipChanged = false;
+		bVehicleTracingRouteCacheInitialized = false;
+		bVehicleTracingRouteRebuildRequested = false;
+		VehicleTracingWorkPhase = 0;
+		VehicleTracingPendingVehicleRefreshes.Empty();
+		VehicleTracingInitialRefreshVehicles.Empty();
+		VehicleTracingInitialRefreshCursor = 0;
+		ResetVehicleTracingRenderWork();
+		RouteOverlayRenderer.Clear();
+	}
+	const FString SegmentKey = FromPathNodeGuid.IsValid() && ToPathNodeGuid.IsValid()
+		? FPathFinderVehicleRouteCache::MakeSegmentKey(FromPathNodeGuid, ToPathNodeGuid)
+		: FString();
+	const FString PreviousSegment = VehicleTracingSegmentOccupancy.GetVehicleSegment(VehicleIdentifier);
+	if (VehicleTracingSegmentOccupancy.UpdateVehicle(VehicleIdentifier, SegmentKey))
+	{
+		VehicleTracingLoadHistory.SetSegmentCount(PreviousSegment, VehicleTracingSegmentOccupancy.GetVehicleCount(PreviousSegment));
+		VehicleTracingLoadHistory.SetSegmentCount(SegmentKey, VehicleTracingSegmentOccupancy.GetVehicleCount(SegmentKey));
+	}
+}
+
 void FPathFinderConsoleCommands::SetVehicleTracingInternal(const TArray<FString>& Args, FOutputDevice* Output)
 {
 	if (Args.Num() < 1)
@@ -1571,7 +2160,17 @@ void FPathFinderConsoleCommands::SetVehicleTracingInternal(const TArray<FString>
 		return;
 	}
 
-	if (!bEnabled)
+	const EPathFinderVehicleTracingMode Mode = !bEnabled
+		? EPathFinderVehicleTracingMode::Off
+		: bNetworkUsageRequested
+			? EPathFinderVehicleTracingMode::NetworkUsage
+			: EPathFinderVehicleTracingMode::TrafficLoad;
+	ApplyVehicleTracingMode(Mode, Output, ResolveWorld());
+}
+
+void FPathFinderConsoleCommands::ApplyVehicleTracingMode(const EPathFinderVehicleTracingMode Mode, FOutputDevice* Output, UWorld* World)
+{
+	if (Mode == EPathFinderVehicleTracingMode::Off)
 	{
 		StopVehicleTracing();
 		UE_LOG(LogPathFinder, Log, TEXT("PathFinder vehicle tracing overlay disabled."));
@@ -1581,11 +2180,31 @@ void FPathFinderConsoleCommands::SetVehicleTracingInternal(const TArray<FString>
 		return;
 	}
 
-	if (bVehicleTracingEnabled && bNetworkUsageTracingEnabled != bNetworkUsageRequested)
+	const bool bNetworkUsageRequested = Mode == EPathFinderVehicleTracingMode::NetworkUsage;
+	const bool bNetworkTrafficRequested = Mode == EPathFinderVehicleTracingMode::NetworkTraffic;
+	RouteOverlayRenderer.SetUnlimitedRange(bNetworkTrafficRequested && bNetworkTrafficUnlimitedRange);
+	if (bVehicleTracingEnabled && (bNetworkUsageTracingEnabled != bNetworkUsageRequested || bNetworkTrafficTracingEnabled != bNetworkTrafficRequested || VehicleTracingBoundWorld.Get() != World))
 	{
-		VehicleTracingLoadWindowsBySegmentKey.Empty();
-		VehicleTracingRouteCache.Clear();
+		VehicleTracingLoadHistory.Clear();
+		ClearVehicleTracingMembership();
+		VehicleTracingSegmentOccupancy.Clear();
+		VehicleTracingWorld.Reset();
+		bVehicleTracingRouteMembershipChanged = false;
+		bVehicleTracingRouteCacheInitialized = false;
+		bVehicleTracingRouteRebuildRequested = false;
+		VehicleTracingPendingVehicleRefreshes.Empty();
+		VehicleTracingWorkPhase = 0;
+		VehicleTracingInitialRefreshVehicles.Empty();
+		VehicleTracingInitialRefreshCursor = 0;
+		ResetVehicleTracingRenderWork();
 		RouteOverlayRenderer.Clear();
+	}
+	VehicleTracingBoundWorld = World;
+	if (bNetworkTrafficRequested)
+	{
+		LastNetworkTrafficDiagnosticState.Reset();
+		ResetVehicleTracingRenderWork();
+		RouteOverlayRenderer.BeginVehiclePathSegmentIndex(World, true);
 	}
 
 	bool bStartedTicker = false;
@@ -1593,38 +2212,50 @@ void FPathFinderConsoleCommands::SetVehicleTracingInternal(const TArray<FString>
 	{
 		VehicleTracingTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateRaw(this, &FPathFinderConsoleCommands::TickVehicleTracing),
-			0.5f);
+			0.0f);
 		bStartedTicker = true;
 	}
 
 	bVehicleTracingEnabled = true;
 	bNetworkUsageTracingEnabled = bNetworkUsageRequested;
-	UWorld* World = ResolveWorld();
+	bNetworkTrafficTracingEnabled = bNetworkTrafficRequested;
 	AFGVehicleSubsystem* VehicleSubsystem = World != nullptr ? AFGVehicleSubsystem::Get(World) : nullptr;
 	APlayerController* PlayerController = World != nullptr ? World->GetFirstPlayerController() : nullptr;
-	const int32 VehicleCount = VehicleSubsystem != nullptr ? VehicleSubsystem->GetAllVehicles().Num() : 0;
+	if (bNetworkTrafficRequested)
+	{
+		WriteNetworkTrafficDiagnostic(TEXT("activation"), World, PlayerController, VehicleSubsystem != nullptr);
+	}
 	const FString MaterialProbeLine = RouteOverlayRenderer.DescribeMaterialProbe();
 	const FString PrerequisiteLine = FString::Printf(
-		TEXT("PathFinder vehicle tracing prerequisites: world=%s player=%s vehicleSubsystem=%s vehicles=%d"),
+		TEXT("PathFinder vehicle tracing prerequisites: world=%s player=%s vehicleSubsystem=%s trackedVehicles=%d"),
 		World != nullptr ? TEXT("ok") : TEXT("missing"),
 		PlayerController != nullptr ? TEXT("ok") : TEXT("missing"),
 		VehicleSubsystem != nullptr ? TEXT("ok") : TEXT("missing"),
-		VehicleCount);
-	UE_LOG(LogPathFinder, Log, TEXT("PathFinder vehicle tracing init: ticker=%s intervalMs=500"), bStartedTicker ? TEXT("started") : TEXT("already-active"));
+		VehicleTracingSegmentOccupancy.GetTrackedVehicleCount());
+	UE_LOG(LogPathFinder, Log, TEXT("PathFinder vehicle tracing init: ticker=%s frame-driven activation targetSliceMs=2"), bStartedTicker ? TEXT("started") : TEXT("already-active"));
 	UE_LOG(LogPathFinder, Log, TEXT("%s"), *MaterialProbeLine);
 	UE_LOG(LogPathFinder, Log, TEXT("%s"), *PrerequisiteLine);
-	UE_LOG(LogPathFinder, Log, TEXT("PathFinder vehicle tracing overlay enabled. Sampling every 500 ms over a 60 second rolling window."));
+	UE_LOG(LogPathFinder, Log, TEXT("PathFinder vehicle tracing overlay enabled. Activation and teardown are frame-driven; live sampling remains every 500 ms over a 60 second rolling window."));
 	UE_LOG(LogPathFinder, Log, TEXT("ok"));
-	WritePathFinderConsoleLine(Output, FString::Printf(TEXT("PathFinder vehicle tracing init: ticker=%s intervalMs=500"), bStartedTicker ? TEXT("started") : TEXT("already-active")));
+	WritePathFinderConsoleLine(Output, FString::Printf(TEXT("PathFinder vehicle tracing init: ticker=%s frame-driven activation targetSliceMs=2"), bStartedTicker ? TEXT("started") : TEXT("already-active")));
 	WritePathFinderConsoleLine(Output, MaterialProbeLine);
 	WritePathFinderConsoleLine(Output, PrerequisiteLine);
 	WriteVehicleTracingStatus(Output);
-	WritePathFinderConsoleLine(Output, TEXT("PathFinder vehicle tracing overlay enabled. Sampling every 500 ms over a 60 second rolling window."));
+	WritePathFinderConsoleLine(Output, TEXT("PathFinder vehicle tracing overlay enabled. Activation and teardown are frame-driven; live sampling remains every 500 ms over a 60 second rolling window."));
 	WritePathFinderConsoleLine(Output, TEXT("ok"));
 }
 
 void FPathFinderConsoleCommands::WriteVehicleTracingStatus(FOutputDevice* Output) const
 {
+	WritePathFinderConsoleLine(Output, FString::Printf(
+		TEXT("PathFinder vehicle tracing initialization: vehicles=%d/%d complete=%s rebuildPending=%s vehicleRefreshes=%d indexedSegments=%d indexPending=%s render=%d/%d"),
+		VehicleTracingInitialRefreshCursor, VehicleTracingInitialRefreshVehicles.Num(),
+		bVehicleTracingRouteCacheInitialized ? TEXT("true") : TEXT("false"),
+		bVehicleTracingRouteRebuildRequested ? TEXT("true") : TEXT("false"),
+		VehicleTracingPendingVehicleRefreshes.Num(),
+		RouteOverlayRenderer.GetVehiclePathSegmentKeys().Num(),
+		RouteOverlayRenderer.HasPendingVehiclePathSegmentIndexWork() ? TEXT("true") : TEXT("false"),
+		VehicleTracingRenderCursor, VehicleTracingRenderKeyCount));
 	if (!bVehicleTracingHasTicked)
 	{
 		WritePathFinderConsoleLine(Output, TEXT("PathFinder vehicle tracing last tick: not-yet-run"));
@@ -1632,19 +2263,20 @@ void FPathFinderConsoleCommands::WriteVehicleTracingStatus(FOutputDevice* Output
 	}
 
 	WritePathFinderConsoleLine(Output, FString::Printf(
-		TEXT("PathFinder vehicle tracing last tick: world=%s player=%s vehicleSubsystem=%s vehiclesScanned=%d validRoutes=%d routeLegs=%d paintSamples=%d candidateSegments=%d drawAttempts=%d drawnSegments=%d failedDraws=%d activeRenderStates=%d"),
+		TEXT("PathFinder vehicle tracing latest: world=%s player=%s vehicleSubsystem=%s completedJobs=%d assignedSegments=%d candidateSegments=%d drawAttempts=%d drawnSegments=%d failedDraws=%d activeRenderStates=%d sliceMs=%.3f maxSliceMs=%.3f activationSnapshotMs=%.3f"),
 		bLastVehicleTracingHadWorld ? TEXT("ok") : TEXT("missing"),
 		bLastVehicleTracingHadPlayer ? TEXT("ok") : TEXT("missing"),
 		bLastVehicleTracingHadVehicleSubsystem ? TEXT("ok") : TEXT("missing"),
 		LastVehicleTracingVehiclesScanned,
-		LastVehicleTracingValidRoutes,
-		LastVehicleTracingRouteLegs,
-		LastVehicleTracingPaintSamples,
+		VehicleTracingRouteCache->GetRouteSegmentKeys().Num(),
 		LastVehicleTracingCandidateSegments,
 		LastVehicleTracingDrawAttempts,
 		LastVehicleTracingDrawnSegments,
 		LastVehicleTracingFailedDraws,
-		LastVehicleTracingActiveRenderStates));
+		LastVehicleTracingActiveRenderStates,
+		LastVehicleTracingSliceMilliseconds,
+		MaxVehicleTracingSliceMilliseconds,
+		LastVehicleTracingInitialSnapshotMilliseconds));
 }
 
 void FPathFinderConsoleCommands::ShowNearestTrafficLabelWithOutput(FOutputDevice& Output) const
@@ -1726,16 +2358,364 @@ void FPathFinderConsoleCommands::MoveToNearestTrafficLabelWithOutput(FOutputDevi
 		*ViewRotation.ToCompactString()));
 }
 
-bool FPathFinderConsoleCommands::TickVehicleTracing(float DeltaSeconds)
+void FPathFinderConsoleCommands::ResetVehicleTracingRenderWork()
 {
-	if (!bVehicleTracingEnabled)
+	bVehicleTracingRenderWorkActive = false;
+	VehicleTracingRenderCursor = 0;
+	VehicleTracingRenderKeyCount = 0;
+	VehicleTracingPruneCursor = 0;
+	VehicleTracingPruneEnd = INDEX_NONE;
+}
+
+void FPathFinderConsoleCommands::ScheduleVehicleTracingRouteRebuild()
+{
+	bVehicleTracingRouteRebuildRequested = true;
+	bVehicleTracingRenderSnapshotComplete = false;
+	if (VehicleTracingActiveJob)
+	{
+		VehicleTracingActiveJob->Cancel();
+	}
+}
+
+static bool TryGetNetworkTrafficDistance(AFGVehiclePathSegment* Segment, const FVector& PlayerLocation, double& DistanceSquared, bool bUnlimited)
+{
+	if (!IsValid(Segment))
 	{
 		return false;
 	}
+	const float Range = IFGSignificanceInterface::Execute_GetSignificanceRange(Segment);
+	USplineComponent* Spline = Segment->GetSplineComponent();
+	if ((!bUnlimited && (!FMath::IsFinite(Range) || Range <= 0.0f)) || Spline == nullptr || Spline->GetNumberOfSplinePoints() < 2)
+	{
+		return false;
+	}
+	const double RangeSquared = static_cast<double>(Range) * Range;
+	if (!bUnlimited && Spline->Bounds.GetBox().ComputeSquaredDistanceToPoint(PlayerLocation) > RangeSquared)
+	{
+		return false;
+	}
+	const FVector Closest = Spline->FindLocationClosestToWorldLocation(PlayerLocation, ESplineCoordinateSpace::World);
+	DistanceSquared = FVector::DistSquared(PlayerLocation, Closest);
+	return FMath::IsFinite(DistanceSquared) && (bUnlimited || DistanceSquared <= RangeSquared);
+}
 
-	UWorld* World = ResolveWorld();
+bool FPathFinderConsoleCommands::TickVehicleTracingRenderWork(UWorld* World, APlayerController* PlayerController, const FPathFinderVehicleRouteCacheUpdateResult& RouteCacheResult, const double TickStartSeconds)
+{
+	const auto RemainingSliceMilliseconds = [TickStartSeconds]()
+	{
+		return FMath::Max(0.0, 2.0 - (FPlatformTime::Seconds() - TickStartSeconds) * 1000.0);
+	};
+	const auto CandidateLess = [](const FNetworkTrafficCandidate& A, const FNetworkTrafficCandidate& B)
+	{
+		return A.DistanceSquared == B.DistanceSquared ? A.Key < B.Key : A.DistanceSquared < B.DistanceSquared;
+	};
+
+	const bool bRenderNetworkUsage = bNetworkUsageTracingEnabled || bNetworkTrafficTracingEnabled;
+	const TArray<FString>& SourceSegmentKeys = bRenderNetworkUsage
+		? RouteOverlayRenderer.GetVehiclePathSegmentKeys()
+		: VehicleTracingRouteCache->GetRouteSegmentKeys();
+	if (!bVehicleTracingRenderWorkActive || bVehicleTracingRenderWorkIsNetwork != bRenderNetworkUsage
+		|| bVehicleTracingRenderWorkIsTraffic != bNetworkTrafficTracingEnabled)
+	{
+		bVehicleTracingRenderWorkActive = true;
+		bVehicleTracingRenderWorkIsNetwork = bRenderNetworkUsage;
+		bVehicleTracingRenderWorkIsTraffic = bNetworkTrafficTracingEnabled;
+		NetworkTrafficScanKeys.Reset();
+		NetworkTrafficCandidates.Reset();
+		NetworkTrafficScanCursor = 0;
+		bNetworkTrafficScanComplete = false;
+		const APawn* Pawn = PlayerController != nullptr ? PlayerController->GetPawn() : nullptr;
+		bNetworkTrafficHasScanLocation = Pawn != nullptr;
+		if (bNetworkTrafficTracingEnabled && Pawn != nullptr)
+		{
+			NetworkTrafficScanLocation = Pawn->GetActorLocation();
+			NetworkTrafficScanKeys = SourceSegmentKeys;
+		}
+		bVehicleTracingRenderSnapshotComplete = bVehicleTracingRouteCacheInitialized
+			&& !bVehicleTracingRouteRebuildRequested && VehicleTracingPendingVehicleRefreshes.IsEmpty()
+			&& VehicleTracingPendingRemovals.IsEmpty() && !VehicleTracingActiveJob
+			&& !RouteOverlayRenderer.HasPendingVehiclePathSegmentIndexWork();
+		VehicleTracingRenderCursor = 0;
+		VehicleTracingRenderKeyCount = SourceSegmentKeys.Num();
+		VehicleTracingPruneCursor = 0;
+		VehicleTracingPruneEnd = INDEX_NONE;
+		LastVehicleTracingDrawAttempts = 0;
+		LastVehicleTracingDrawnSegments = 0;
+		LastVehicleTracingFailedDraws = 0;
+		LastVehicleTracingDrawnHiddenOwners = 0;
+	}
+
+	if (bNetworkTrafficTracingEnabled && !bNetworkTrafficScanComplete)
+	{
+		while (NetworkTrafficScanCursor < NetworkTrafficScanKeys.Num() && RemainingSliceMilliseconds() > 0.0)
+		{
+			const FString& Key = NetworkTrafficScanKeys[NetworkTrafficScanCursor++];
+			double DistanceSquared = 0.0;
+			if (TryGetNetworkTrafficDistance(RouteOverlayRenderer.FindVehiclePathSegment(Key), NetworkTrafficScanLocation, DistanceSquared, bNetworkTrafficUnlimitedRange))
+			{
+				RouteOverlayRenderer.RefreshSegmentRange(Key);
+				NetworkTrafficCandidates.HeapPush(FNetworkTrafficCandidate{Key, DistanceSquared}, CandidateLess);
+			}
+			else
+			{
+				RouteOverlayRenderer.RemoveSegment(Key);
+			}
+		}
+		if (NetworkTrafficScanCursor < NetworkTrafficScanKeys.Num())
+		{
+			return true;
+		}
+		bNetworkTrafficScanComplete = true;
+		VehicleTracingRenderKeyCount = NetworkTrafficCandidates.Num();
+	}
+
+	const TMap<FString, int32>& RouteSegmentReferenceCounts = VehicleTracingRouteCache->GetRouteSegmentReferenceCounts();
+	const TMap<FString, FPathFinderPaintSample>& PaintSamplesBySegmentKey = VehicleTracingRouteCache->GetPaintSamplesBySegmentKey();
+	while ((bNetworkTrafficTracingEnabled ? !NetworkTrafficCandidates.IsEmpty() : VehicleTracingRenderCursor < FMath::Min(VehicleTracingRenderKeyCount, SourceSegmentKeys.Num())) && RemainingSliceMilliseconds() > 0.0)
+	{
+		FString SegmentKey;
+		if (bNetworkTrafficTracingEnabled)
+		{
+			FNetworkTrafficCandidate Candidate;
+			NetworkTrafficCandidates.HeapPop(Candidate, CandidateLess, EAllowShrinking::No);
+			SegmentKey = MoveTemp(Candidate.Key);
+			++VehicleTracingRenderCursor;
+		}
+		else
+		{
+			SegmentKey = SourceSegmentKeys[VehicleTracingRenderCursor++];
+		}
+		if (bNetworkTrafficTracingEnabled)
+		{
+			const APawn* Pawn = PlayerController != nullptr ? PlayerController->GetPawn() : nullptr;
+			double DistanceSquared = 0.0;
+			if (Pawn == nullptr || !TryGetNetworkTrafficDistance(RouteOverlayRenderer.FindVehiclePathSegment(SegmentKey), Pawn->GetActorLocation(), DistanceSquared, bNetworkTrafficUnlimitedRange))
+			{
+				RouteOverlayRenderer.RemoveSegment(SegmentKey);
+				continue;
+			}
+		}
+		bool bDrawn = false;
+		if (bRenderNetworkUsage)
+		{
+			AFGVehiclePathSegment* SegmentActor = RouteOverlayRenderer.FindVehiclePathSegment(SegmentKey);
+			if (SegmentActor != nullptr)
+			{
+				AFGVehiclePathNode* EndNode = SegmentActor->GetEndNode();
+				const FString ReverseKey = EndNode != nullptr
+					? FPathFinderVehicleRouteCache::MakeSegmentKey(EndNode->GetPathNodeGUID(), SegmentActor->GetStartPathNodeGuid()) : FString();
+				const bool bUseReverse = !ReverseKey.IsEmpty() && RouteOverlayRenderer.FindVehiclePathSegment(ReverseKey) == nullptr;
+				const bool bAssigned = RouteSegmentReferenceCounts.Contains(SegmentKey)
+					|| (bUseReverse && RouteSegmentReferenceCounts.Contains(ReverseKey));
+				const float Load = bNetworkTrafficTracingEnabled && bAssigned
+					? VehicleTracingLoadHistory.GetLoad(SegmentKey) + (bUseReverse ? VehicleTracingLoadHistory.GetLoad(ReverseKey) : 0.0f) : 0.0f;
+				const FLinearColor SegmentColor = bNetworkTrafficTracingEnabled
+					? (bAssigned ? (Load <= 0.0f ? FLinearColor::Green : GetPathFinderTrafficColor(FPathFinderTrafficLoadWindow::CalculateTrafficBucket(Load))) : PathFinderNetworkUnusedColor)
+					: (bAssigned ? PathFinderNetworkAssignedColor : PathFinderNetworkUnusedColor);
+				const FString Label = bNetworkTrafficTracingEnabled && bAssigned
+					? FPathFinderTrafficLoadWindow::FormatAverageOccupancyText(Load) : FString();
+				++LastVehicleTracingDrawAttempts;
+				if (RouteOverlayRenderer.UpdateSegmentColor(SegmentKey, SegmentColor))
+				{
+					RouteOverlayRenderer.UpdateSegmentLabel(SegmentKey, Label);
+					bDrawn = true;
+				}
+				else
+				{
+					bDrawn = RouteOverlayRenderer.DrawPathSegment(SegmentActor, SegmentKey, SegmentColor, true, Label);
+				}
+				if (bDrawn && SegmentActor->IsHidden())
+				{
+					++LastVehicleTracingDrawnHiddenOwners;
+				}
+			}
+		}
+		else if (const FPathFinderPaintSample* PaintSample = PaintSamplesBySegmentKey.Find(SegmentKey))
+		{
+			const float Load = VehicleTracingLoadHistory.GetLoad(SegmentKey);
+			const int32 Bucket = FPathFinderTrafficLoadWindow::CalculateTrafficBucket(Load);
+			const FString LoadText = FPathFinderTrafficLoadWindow::FormatAverageOccupancyText(Load);
+			++LastVehicleTracingDrawAttempts;
+			if (RouteOverlayRenderer.UpdateSegmentColor(SegmentKey, GetPathFinderTrafficColor(Bucket)))
+			{
+				RouteOverlayRenderer.UpdateSegmentLabel(SegmentKey, LoadText);
+				bDrawn = true;
+			}
+			else
+			{
+				bDrawn = RouteOverlayRenderer.DrawPaintSample(World, SegmentKey, *PaintSample, GetPathFinderTrafficColor(Bucket), true, LoadText);
+			}
+		}
+
+		if (bDrawn)
+		{
+			++LastVehicleTracingDrawnSegments;
+		}
+		else
+		{
+			++LastVehicleTracingFailedDraws;
+		}
+	}
+
+	RouteOverlayRenderer.ProcessPendingRemovalWork(RemainingSliceMilliseconds());
+	if (bNetworkTrafficTracingEnabled ? NetworkTrafficCandidates.IsEmpty() : VehicleTracingRenderCursor >= FMath::Min(VehicleTracingRenderKeyCount, SourceSegmentKeys.Num()))
+	{
+		const bool bCanPrune = bVehicleTracingRenderSnapshotComplete && bVehicleTracingRouteCacheInitialized
+			&& !bVehicleTracingRouteRebuildRequested && VehicleTracingPendingVehicleRefreshes.IsEmpty()
+			&& VehicleTracingPendingRemovals.IsEmpty() && !VehicleTracingActiveJob
+			&& !RouteOverlayRenderer.HasPendingVehiclePathSegmentIndexWork();
+		if (bCanPrune || (bNetworkTrafficTracingEnabled && bNetworkTrafficHasScanLocation))
+		{
+			const bool bPruneComplete = RouteOverlayRenderer.PruneStep(
+				VehicleTracingPruneCursor,
+				VehicleTracingPruneEnd,
+				TickStartSeconds + 0.002,
+				[this, bRenderNetworkUsage, bCanPrune, PlayerController](const FString& SegmentKey)
+				{
+					if (bNetworkTrafficTracingEnabled)
+					{
+						AFGVehiclePathSegment* Segment = RouteOverlayRenderer.FindVehiclePathSegment(SegmentKey);
+						if (Segment == nullptr)
+						{
+							return !bCanPrune;
+						}
+						const APawn* Pawn = PlayerController != nullptr ? PlayerController->GetPawn() : nullptr;
+						double DistanceSquared = 0.0;
+						return Pawn == nullptr || TryGetNetworkTrafficDistance(Segment, Pawn->GetActorLocation(), DistanceSquared, bNetworkTrafficUnlimitedRange);
+					}
+					if (bRenderNetworkUsage)
+					{
+						return RouteOverlayRenderer.FindVehiclePathSegment(SegmentKey) != nullptr;
+					}
+					return VehicleTracingRouteCache->GetRouteSegmentReferenceCounts().Contains(SegmentKey);
+				});
+			if (!bPruneComplete)
+			{
+				LastVehicleTracingCandidateSegments = VehicleTracingRenderKeyCount;
+				LastVehicleTracingActiveRenderStates = RouteOverlayRenderer.GetRenderStateCount();
+				LastVehicleTracingSliceMilliseconds = (FPlatformTime::Seconds() - TickStartSeconds) * 1000.0;
+				MaxVehicleTracingSliceMilliseconds = FMath::Max(MaxVehicleTracingSliceMilliseconds, LastVehicleTracingSliceMilliseconds);
+				return true;
+			}
+		}
+		else if (VehicleTracingPruneEnd != INDEX_NONE)
+		{
+			VehicleTracingPruneCursor = 0;
+			VehicleTracingPruneEnd = INDEX_NONE;
+		}
+		RouteOverlayRenderer.FlushQueuedLabelUpdates();
+		bVehicleTracingRenderWorkActive = false;
+		VehicleTracingPruneCursor = 0;
+		VehicleTracingPruneEnd = INDEX_NONE;
+		NextVehicleTracingRefreshSeconds = FPlatformTime::Seconds() + 0.5;
+	}
+
+	bVehicleTracingHasTicked = true;
+	bLastVehicleTracingHadWorld = true;
+	bLastVehicleTracingHadPlayer = PlayerController != nullptr;
+	bLastVehicleTracingHadVehicleSubsystem = true;
+	LastVehicleTracingCandidateSegments = VehicleTracingRenderKeyCount;
+	LastVehicleTracingActiveRenderStates = RouteOverlayRenderer.GetRenderStateCount();
+	LastVehicleTracingSliceMilliseconds = (FPlatformTime::Seconds() - TickStartSeconds) * 1000.0;
+	MaxVehicleTracingSliceMilliseconds = FMath::Max(MaxVehicleTracingSliceMilliseconds, LastVehicleTracingSliceMilliseconds);
+	if (bNetworkTrafficTracingEnabled && !bVehicleTracingRenderWorkActive && PlayerController != nullptr
+		&& bVehicleTracingRouteCacheInitialized && !RouteOverlayRenderer.HasPendingVehiclePathSegmentIndexWork())
+	{
+		WriteNetworkTrafficDiagnostic(TEXT("complete"), World, PlayerController, true);
+	}
+	return true;
+}
+
+void FPathFinderConsoleCommands::WriteNetworkTrafficDiagnostic(const TCHAR* Phase, UWorld* World, APlayerController* PlayerController, bool bHasSubsystem)
+{
+	const int32 IndexedSegments = RouteOverlayRenderer.GetVehiclePathSegmentKeys().Num();
+	const FString State = FString::Printf(TEXT("%s|%s|%s|%d|%d|%d|%d|%d"), Phase, *GetNameSafe(World), *GetNameSafe(PlayerController),
+		bHasSubsystem, IndexedSegments, LastVehicleTracingDrawnSegments, LastVehicleTracingFailedDraws, LastVehicleTracingDrawnHiddenOwners);
+	if (State == LastNetworkTrafficDiagnosticState)
+	{
+		return;
+	}
+	const double CurrentTimeSeconds = FPlatformTime::Seconds();
+	if (FCString::Stricmp(Phase, TEXT("complete")) == 0 && LastNetworkTrafficCompleteWriteSeconds > 0.0
+		&& CurrentTimeSeconds - LastNetworkTrafficCompleteWriteSeconds < 5.0)
+	{
+		return;
+	}
+	const FString Directory = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Logs"));
+	IFileManager::Get().MakeDirectory(*Directory, true);
+	const FString Path = FPaths::Combine(Directory, TEXT("PathFinderNetworkTrafficStatus.txt"));
+	const FString Status = FString::Printf(
+		TEXT("utc=%s build=%s mode=network-traffic phase=%s world=%s player=%s subsystem=%s initialized=%d indexed=%d indexPending=%d candidates=%d attempts=%d drawn=%d failed=%d drawnHiddenOwners=%d renderStates=%d\n%s\n"),
+		*FDateTime::UtcNow().ToIso8601(), ANSI_TO_TCHAR(__DATE__ " " __TIME__), Phase, *GetNameSafe(World), *GetNameSafe(PlayerController),
+		bHasSubsystem ? TEXT("ok") : TEXT("missing"), bVehicleTracingRouteCacheInitialized,
+		IndexedSegments, RouteOverlayRenderer.HasPendingVehiclePathSegmentIndexWork(),
+		LastVehicleTracingCandidateSegments, LastVehicleTracingDrawAttempts, LastVehicleTracingDrawnSegments,
+		LastVehicleTracingFailedDraws, LastVehicleTracingDrawnHiddenOwners, LastVehicleTracingActiveRenderStates,
+		*RouteOverlayRenderer.DescribeMaterialProbe());
+	if (!FFileHelper::SaveStringToFile(Status, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
+		UE_LOG(LogPathFinder, Warning, TEXT("Unable to write Network Traffic status to %s"), *Path);
+		return;
+	}
+	LastNetworkTrafficDiagnosticState = State;
+	if (FCString::Stricmp(Phase, TEXT("complete")) == 0)
+	{
+		LastNetworkTrafficCompleteWriteSeconds = CurrentTimeSeconds;
+	}
+}
+
+bool FPathFinderConsoleCommands::TickVehicleTracing(float DeltaSeconds)
+{
+	const double TickStartSeconds = FPlatformTime::Seconds();
+	constexpr double TargetSliceMilliseconds = 2.0;
+	const auto RemainingSliceMilliseconds = [TickStartSeconds]()
+	{
+		return FMath::Max(0.0, TargetSliceMilliseconds - (FPlatformTime::Seconds() - TickStartSeconds) * 1000.0);
+	};
+	const double PendingRemovalBudgetMilliseconds = RemainingSliceMilliseconds();
+	if (PendingRemovalBudgetMilliseconds > 0.0)
+	{
+		RouteOverlayRenderer.ProcessPendingRemovalWork(PendingRemovalBudgetMilliseconds);
+	}
+	if (!bVehicleTracingEnabled)
+	{
+		if (RouteOverlayRenderer.HasPendingRemovalWork())
+		{
+			return true;
+		}
+		VehicleTracingTickerHandle.Reset();
+		return false;
+	}
+	const double CurrentTimeSeconds = TickStartSeconds;
+	if (!bNetworkUsageTracingEnabled)
+	{
+		VehicleTracingLoadHistory.Tick(CurrentTimeSeconds, VehicleTracingSegmentOccupancy);
+	}
+	if (bVehicleTracingRouteCacheInitialized
+		&& !bVehicleTracingRouteRebuildRequested
+		&& VehicleTracingPendingVehicleRefreshes.IsEmpty()
+		&& VehicleTracingPendingRemovals.IsEmpty()
+		&& !VehicleTracingActiveJob
+		&& CurrentTimeSeconds < NextVehicleTracingRefreshSeconds
+		&& !bVehicleTracingRenderWorkActive
+		&& !RouteOverlayRenderer.HasPendingVehiclePathSegmentIndexWork())
+	{
+		if (bNetworkTrafficTracingEnabled)
+		{
+			UWorld* World = VehicleTracingBoundWorld.Get();
+			APlayerController* PlayerController = World != nullptr ? World->GetFirstPlayerController() : nullptr;
+			if (World != nullptr && PlayerController != nullptr)
+			{
+				WriteNetworkTrafficDiagnostic(TEXT("complete"), World, PlayerController, true);
+			}
+		}
+		return true;
+	}
+
+	UWorld* World = VehicleTracingBoundWorld.Get();
 	if (World == nullptr)
 	{
+		if (bNetworkTrafficTracingEnabled) WriteNetworkTrafficDiagnostic(TEXT("missing-world"), nullptr, nullptr, false);
 		bVehicleTracingHasTicked = true;
 		bLastVehicleTracingHadWorld = false;
 		bLastVehicleTracingHadPlayer = false;
@@ -1748,8 +2728,16 @@ bool FPathFinderConsoleCommands::TickVehicleTracing(float DeltaSeconds)
 		LastVehicleTracingDrawAttempts = 0;
 		LastVehicleTracingDrawnSegments = 0;
 		LastVehicleTracingFailedDraws = 0;
-		VehicleTracingLoadWindowsBySegmentKey.Empty();
-		VehicleTracingRouteCache.Clear();
+		VehicleTracingLoadHistory.Clear();
+		ClearVehicleTracingMembership();
+		VehicleTracingSegmentOccupancy.Clear();
+		VehicleTracingWorld.Reset();
+		bVehicleTracingRouteMembershipChanged = false;
+		bVehicleTracingRouteCacheInitialized = false;
+		bVehicleTracingRouteRebuildRequested = false;
+		VehicleTracingPendingVehicleRefreshes.Empty();
+		VehicleTracingInitialRefreshVehicles.Empty();
+		VehicleTracingInitialRefreshCursor = 0;
 		RouteOverlayRenderer.Clear();
 		LastVehicleTracingActiveRenderStates = RouteOverlayRenderer.GetRenderStateCount();
 		return true;
@@ -1758,6 +2746,7 @@ bool FPathFinderConsoleCommands::TickVehicleTracing(float DeltaSeconds)
 	AFGVehicleSubsystem* VehicleSubsystem = AFGVehicleSubsystem::Get(World);
 	if (VehicleSubsystem == nullptr)
 	{
+		if (bNetworkTrafficTracingEnabled) WriteNetworkTrafficDiagnostic(TEXT("missing-subsystem"), World, World->GetFirstPlayerController(), false);
 		bVehicleTracingHasTicked = true;
 		bLastVehicleTracingHadWorld = true;
 		bLastVehicleTracingHadPlayer = World->GetFirstPlayerController() != nullptr;
@@ -1770,221 +2759,164 @@ bool FPathFinderConsoleCommands::TickVehicleTracing(float DeltaSeconds)
 		LastVehicleTracingDrawAttempts = 0;
 		LastVehicleTracingDrawnSegments = 0;
 		LastVehicleTracingFailedDraws = 0;
-		VehicleTracingLoadWindowsBySegmentKey.Empty();
-		VehicleTracingRouteCache.Clear();
+		VehicleTracingLoadHistory.Clear();
+		ClearVehicleTracingMembership();
+		VehicleTracingSegmentOccupancy.Clear();
+		VehicleTracingWorld.Reset();
+		bVehicleTracingRouteMembershipChanged = false;
+		bVehicleTracingRouteCacheInitialized = false;
+		bVehicleTracingRouteRebuildRequested = false;
+		VehicleTracingPendingVehicleRefreshes.Empty();
+		VehicleTracingInitialRefreshVehicles.Empty();
+		VehicleTracingInitialRefreshCursor = 0;
 		RouteOverlayRenderer.Clear();
 		LastVehicleTracingActiveRenderStates = RouteOverlayRenderer.GetRenderStateCount();
 		return true;
 	}
 
 	APlayerController* PlayerController = World->GetFirstPlayerController();
-	const TArray<AFGWheeledVehicleIdentifier*>& VehicleIdentifiers = VehicleSubsystem->GetAllVehicles();
-	const FPathFinderVehicleRouteCacheUpdateResult RouteCacheResult = VehicleTracingRouteCache.Update(World, PlayerController, VehicleIdentifiers);
-	const TMap<FString, int32>& RouteSegmentReferenceCounts = VehicleTracingRouteCache.GetRouteSegmentReferenceCounts();
-	const TMap<FString, FPathFinderPaintSample>& PaintSamplesBySegmentKey = VehicleTracingRouteCache.GetPaintSamplesBySegmentKey();
-
-	if (bNetworkUsageTracingEnabled)
+	if (bNetworkTrafficTracingEnabled && PlayerController == nullptr)
 	{
-		TSet<FString> CurrentRouteSegmentKeys;
-		int32 DrawAttempts = 0;
-		int32 DrawnSegments = 0;
-		for (TActorIterator<AFGVehiclePathSegment> SegmentIterator(World); SegmentIterator; ++SegmentIterator)
+		WriteNetworkTrafficDiagnostic(TEXT("missing-player"), World, nullptr, true);
+	}
+	FPathFinderVehicleRouteCacheUpdateResult RouteCacheResult;
+	if (VehicleTracingWorld.Get() != World)
+	{
+		VehicleTracingLoadHistory.Clear();
+		ClearVehicleTracingMembership();
+		VehicleTracingSegmentOccupancy.Clear();
+		VehicleTracingWorld = World;
+		bVehicleTracingRouteMembershipChanged = false;
+		bVehicleTracingRouteCacheInitialized = false;
+		bVehicleTracingRouteRebuildRequested = false;
+		VehicleTracingPendingVehicleRefreshes.Empty();
+		VehicleTracingInitialRefreshVehicles.Empty();
+		VehicleTracingInitialRefreshCursor = 0;
+		ResetVehicleTracingRenderWork();
+	}
+	RouteOverlayRenderer.BeginVehiclePathSegmentIndex(World, false, bNetworkTrafficTracingEnabled);
+	const int32 WorkPhase = VehicleTracingWorkPhase;
+	VehicleTracingWorkPhase = (VehicleTracingWorkPhase + 1) % 3;
+	if (WorkPhase == 0 && RouteOverlayRenderer.HasPendingVehiclePathSegmentIndexWork())
+	{
+		RouteOverlayRenderer.ProcessVehiclePathSegmentIndexWork(RemainingSliceMilliseconds());
+	}
+	if (WorkPhase == 1)
+	{
+		const double Deadline = TickStartSeconds + 0.00175;
+		if (bVehicleTracingRouteCacheInitialized && bVehicleTracingRouteRebuildRequested && !VehicleTracingActiveJob)
 		{
-			AFGVehiclePathSegment* SegmentActor = *SegmentIterator;
-			AFGVehiclePathNode* EndNode = SegmentActor != nullptr ? SegmentActor->GetEndNode() : nullptr;
-			if (SegmentActor == nullptr || SegmentActor->IsActorBeingDestroyed() || EndNode == nullptr)
+			bVehicleTracingRouteRebuildRequested = false;
+			bVehicleTracingRouteCacheInitialized = false;
+			bVehicleTracingSnapshotComplete = false;
+			VehicleTracingSnapshotCursor = 0;
+			VehicleTracingSnapshotExpectedCount = INDEX_NONE;
+			LastVehicleTracingInitialSnapshotMilliseconds = 0.0;
+			VehicleTracingInitialRefreshVehicles.Empty();
+			VehicleTracingInitialRefreshCursor = 0;
+		}
+		const TArray<AFGWheeledVehicleIdentifier*>& Vehicles = VehicleSubsystem->GetAllVehicles();
+		if (!bVehicleTracingRouteCacheInitialized && VehicleTracingSnapshotExpectedCount != INDEX_NONE
+			&& Vehicles.Num() != VehicleTracingSnapshotExpectedCount)
+		{
+			bVehicleTracingRouteRebuildRequested = true;
+		}
+		if (!bVehicleTracingRouteCacheInitialized && !bVehicleTracingSnapshotComplete)
+		{
+			const double SnapshotStart = FPlatformTime::Seconds();
+			if (VehicleTracingSnapshotExpectedCount == INDEX_NONE)
 			{
+				VehicleTracingSnapshotExpectedCount = Vehicles.Num();
+			}
+			if (Vehicles.Num() != VehicleTracingSnapshotExpectedCount)
+			{
+				bVehicleTracingRouteRebuildRequested = true;
+			}
+			while (VehicleTracingSnapshotCursor < Vehicles.Num() && FPlatformTime::Seconds() < Deadline)
+			{
+				VehicleTracingInitialRefreshVehicles.Add(Vehicles[VehicleTracingSnapshotCursor++]);
+			}
+			LastVehicleTracingInitialSnapshotMilliseconds += (FPlatformTime::Seconds() - SnapshotStart) * 1000.0;
+			bVehicleTracingSnapshotComplete = VehicleTracingSnapshotCursor >= Vehicles.Num();
+		}
+		while (FPlatformTime::Seconds() < Deadline)
+		{
+			if (VehicleTracingActiveJob)
+			{
+				bVehicleTracingRouteMembershipChanged = true;
+				if (!VehicleTracingActiveJob->Step(Deadline)) break;
+				VehicleTracingActiveJob.Reset();
+				VehicleTracingActiveJobKey.Reset();
+				++LastVehicleTracingVehiclesScanned;
 				continue;
 			}
-
-			const FString SegmentKey = FPathFinderVehicleRouteCache::MakeSegmentKey(
-				SegmentActor->GetStartPathNodeGuid(),
-				EndNode->GetPathNodeGUID());
-			const bool bAssigned = RouteSegmentReferenceCounts.Contains(SegmentKey);
-			CurrentRouteSegmentKeys.Add(SegmentKey);
-			++DrawAttempts;
-			if (RouteOverlayRenderer.DrawPathSegment(
-				SegmentActor,
-				SegmentKey,
-				bAssigned ? PathFinderNetworkAssignedColor : PathFinderNetworkUnusedColor,
-				true,
-				FString()))
+			if (!VehicleTracingPendingRemovals.IsEmpty())
 			{
-				++DrawnSegments;
+				auto It = VehicleTracingPendingRemovals.CreateIterator();
+				const TObjectKey<AFGWheeledVehicleIdentifier> Key = *It;
+				It.RemoveCurrent();
+				VehicleTracingActiveJobKey = Key;
+				VehicleTracingActiveJob = MakeUnique<FPathFinderTracingVehicleJob>(*VehicleTracingRouteCache, Key);
+				continue;
+			}
+			AFGWheeledVehicleIdentifier* Vehicle = nullptr;
+			if (!bVehicleTracingRouteCacheInitialized && bVehicleTracingSnapshotComplete && VehicleTracingInitialRefreshCursor < VehicleTracingInitialRefreshVehicles.Num())
+			{
+				Vehicle = VehicleTracingInitialRefreshVehicles[VehicleTracingInitialRefreshCursor++].Get();
+			}
+			else if (bVehicleTracingRouteCacheInitialized && !VehicleTracingPendingVehicleRefreshes.IsEmpty())
+			{
+				auto It = VehicleTracingPendingVehicleRefreshes.CreateIterator();
+				Vehicle = It->Get();
+				It.RemoveCurrent();
+			}
+			else break;
+			if (IsValid(Vehicle) && !VehicleTracingRemovedVehicleKeys.Contains(TObjectKey<AFGWheeledVehicleIdentifier>(Vehicle)))
+			{
+				VehicleTracingActiveJobKey = TObjectKey<AFGWheeledVehicleIdentifier>(Vehicle);
+				VehicleTracingActiveJob = MakeUnique<FPathFinderTracingVehicleJob>(*VehicleTracingRouteCache, Vehicle, false);
 			}
 		}
-
-		VehicleTracingLoadWindowsBySegmentKey.Empty();
-		RouteOverlayRenderer.RemoveStaleSegments(CurrentRouteSegmentKeys);
-		bVehicleTracingHasTicked = true;
-		bLastVehicleTracingHadWorld = true;
-		bLastVehicleTracingHadPlayer = PlayerController != nullptr;
-		bLastVehicleTracingHadVehicleSubsystem = true;
-		LastVehicleTracingVehiclesScanned = RouteCacheResult.VehiclesScanned;
-		LastVehicleTracingValidRoutes = RouteCacheResult.ValidRoutes;
-		LastVehicleTracingRouteLegs = RouteCacheResult.RouteLegs;
-		LastVehicleTracingPaintSamples = RouteCacheResult.PaintSampleCount;
-		LastVehicleTracingCandidateSegments = CurrentRouteSegmentKeys.Num();
-		LastVehicleTracingDrawAttempts = DrawAttempts;
-		LastVehicleTracingDrawnSegments = DrawnSegments;
-		LastVehicleTracingFailedDraws = DrawAttempts - DrawnSegments;
-		LastVehicleTracingActiveRenderStates = RouteOverlayRenderer.GetRenderStateCount();
+		if (!bVehicleTracingRouteCacheInitialized && bVehicleTracingSnapshotComplete && !VehicleTracingActiveJob
+			&& VehicleTracingPendingRemovals.IsEmpty() && VehicleTracingInitialRefreshCursor >= VehicleTracingInitialRefreshVehicles.Num())
+		{
+			bVehicleTracingRouteCacheInitialized = true;
+		}
+	}
+	if (RemainingSliceMilliseconds() <= 0.0 || (!bVehicleTracingRenderWorkActive && CurrentTimeSeconds < NextVehicleTracingRefreshSeconds))
+	{
+		LastVehicleTracingSliceMilliseconds = (FPlatformTime::Seconds() - TickStartSeconds) * 1000.0;
+		MaxVehicleTracingSliceMilliseconds = FMath::Max(MaxVehicleTracingSliceMilliseconds, LastVehicleTracingSliceMilliseconds);
 		return true;
 	}
+	RouteCacheResult.bRouteMembershipChanged |= bVehicleTracingRouteMembershipChanged;
+	bVehicleTracingRouteMembershipChanged = false;
+	return TickVehicleTracingRenderWork(World, PlayerController, RouteCacheResult, TickStartSeconds);
 
-	if (RouteSegmentReferenceCounts.Num() == 0)
-	{
-		VehicleTracingLoadWindowsBySegmentKey.Empty();
-		RouteOverlayRenderer.Clear();
-		bVehicleTracingHasTicked = true;
-		bLastVehicleTracingHadWorld = true;
-		bLastVehicleTracingHadPlayer = PlayerController != nullptr;
-		bLastVehicleTracingHadVehicleSubsystem = true;
-		LastVehicleTracingVehiclesScanned = RouteCacheResult.VehiclesScanned;
-		LastVehicleTracingValidRoutes = RouteCacheResult.ValidRoutes;
-		LastVehicleTracingRouteLegs = RouteCacheResult.RouteLegs;
-		LastVehicleTracingPaintSamples = RouteCacheResult.PaintSampleCount;
-		LastVehicleTracingCandidateSegments = 0;
-		LastVehicleTracingDrawAttempts = 0;
-		LastVehicleTracingDrawnSegments = 0;
-		LastVehicleTracingFailedDraws = 0;
-		LastVehicleTracingActiveRenderStates = RouteOverlayRenderer.GetRenderStateCount();
-		return true;
-	}
-
-	TMap<FString, int32> CurrentVehicleCountBySegmentKey;
-	TSet<FString> CurrentRouteSegmentKeys;
-	for (const TPair<FString, int32>& RouteSegmentReferenceCountEntry : RouteSegmentReferenceCounts)
-	{
-		CurrentRouteSegmentKeys.Add(RouteSegmentReferenceCountEntry.Key);
-		CurrentVehicleCountBySegmentKey.Add(RouteSegmentReferenceCountEntry.Key, 0);
-	}
-
-	for (AFGWheeledVehicleIdentifier* VehicleIdentifier : VehicleIdentifiers)
-	{
-		if (VehicleIdentifier == nullptr)
-		{
-			continue;
-		}
-
-		const FString SegmentKey = FPathFinderVehicleRouteCache::MakeSegmentKey(VehicleIdentifier->GetCurrentFromPathNodeGUID(), VehicleIdentifier->GetCurrentToPathNodeGUID());
-		int32* VehicleCount = CurrentVehicleCountBySegmentKey.Find(SegmentKey);
-		if (VehicleCount != nullptr)
-		{
-			++(*VehicleCount);
-		}
-	}
-
-	TSet<FString> ChangedTrafficBucketSegmentKeys;
-	for (const FString& SegmentKey : CurrentRouteSegmentKeys)
-	{
-		const int32 CurrentVehicleCount = CurrentVehicleCountBySegmentKey.FindRef(SegmentKey);
-		FPathFinderTrafficLoadWindow& TrafficLoadWindow = VehicleTracingLoadWindowsBySegmentKey.FindOrAdd(SegmentKey);
-		const FPathFinderTrafficLoadSampleResult SampleResult = TrafficLoadWindow.AddVehicleCountSample(CurrentVehicleCount);
-		if (SampleResult.bLoadTextChanged)
-		{
-			RouteOverlayRenderer.QueueLabelUpdate(SegmentKey, TrafficLoadWindow.GetLoadText());
-		}
-
-		if (SampleResult.bTrafficBucketChanged)
-		{
-			ChangedTrafficBucketSegmentKeys.Add(SegmentKey);
-		}
-	}
-
-	TArray<FString> StaleVehicleLoadKeys;
-	for (const TPair<FString, FPathFinderTrafficLoadWindow>& TrafficLoadWindowEntry : VehicleTracingLoadWindowsBySegmentKey)
-	{
-		if (!CurrentRouteSegmentKeys.Contains(TrafficLoadWindowEntry.Key))
-		{
-			StaleVehicleLoadKeys.Add(TrafficLoadWindowEntry.Key);
-		}
-	}
-
-	for (const FString& StaleVehicleLoadKey : StaleVehicleLoadKeys)
-	{
-		VehicleTracingLoadWindowsBySegmentKey.Remove(StaleVehicleLoadKey);
-	}
-
-	TSet<FString> DrawnRouteSegmentKeys;
-	int32 DrawAttempts = 0;
-	TSet<FString> RouteSegmentKeysNeedingDraw = VehicleTracingRouteCache.ConsumeDirtySegmentKeys();
-	for (const FString& ChangedTrafficBucketSegmentKey : ChangedTrafficBucketSegmentKeys)
-	{
-		if (RouteSegmentKeysNeedingDraw.Contains(ChangedTrafficBucketSegmentKey))
-		{
-			continue;
-		}
-
-		const FPathFinderTrafficLoadWindow* TrafficLoadWindow = VehicleTracingLoadWindowsBySegmentKey.Find(ChangedTrafficBucketSegmentKey);
-		const int32 Bucket = TrafficLoadWindow != nullptr ? TrafficLoadWindow->GetTrafficBucket() : 0;
-		if (!RouteOverlayRenderer.UpdateSegmentColor(ChangedTrafficBucketSegmentKey, GetPathFinderTrafficColor(Bucket)))
-		{
-			RouteSegmentKeysNeedingDraw.Add(ChangedTrafficBucketSegmentKey);
-		}
-	}
-
-	TSet<FString> FailedRouteSegmentKeys;
-	for (const FString& SegmentKey : RouteSegmentKeysNeedingDraw)
-	{
-		const FPathFinderPaintSample* PaintSample = PaintSamplesBySegmentKey.Find(SegmentKey);
-		if (PaintSample == nullptr)
-		{
-			continue;
-		}
-
-		const FPathFinderTrafficLoadWindow* TrafficLoadWindow = VehicleTracingLoadWindowsBySegmentKey.Find(SegmentKey);
-		static const FString ZeroLoadText(TEXT("0.0/s"));
-		const FString& LoadText = TrafficLoadWindow != nullptr ? TrafficLoadWindow->GetLoadText() : ZeroLoadText;
-		const int32 Bucket = TrafficLoadWindow != nullptr ? TrafficLoadWindow->GetTrafficBucket() : 0;
-		++DrawAttempts;
-		if (RouteOverlayRenderer.DrawPaintSample(World, SegmentKey, *PaintSample, GetPathFinderTrafficColor(Bucket), true, LoadText))
-		{
-			DrawnRouteSegmentKeys.Add(SegmentKey);
-		}
-		else
-		{
-			FailedRouteSegmentKeys.Add(SegmentKey);
-		}
-	}
-
-	for (const FString& FailedRouteSegmentKey : FailedRouteSegmentKeys)
-	{
-		VehicleTracingRouteCache.MarkSegmentDirty(FailedRouteSegmentKey);
-	}
-
-	RouteOverlayRenderer.FlushQueuedLabelUpdates();
-	if (RouteCacheResult.bRouteMembershipChanged)
-	{
-		RouteOverlayRenderer.RemoveStaleSegments(CurrentRouteSegmentKeys);
-	}
-
-	bVehicleTracingHasTicked = true;
-	bLastVehicleTracingHadWorld = true;
-	bLastVehicleTracingHadPlayer = PlayerController != nullptr;
-	bLastVehicleTracingHadVehicleSubsystem = true;
-	LastVehicleTracingVehiclesScanned = RouteCacheResult.VehiclesScanned;
-	LastVehicleTracingValidRoutes = RouteCacheResult.ValidRoutes;
-	LastVehicleTracingRouteLegs = RouteCacheResult.RouteLegs;
-	LastVehicleTracingPaintSamples = RouteCacheResult.PaintSampleCount;
-	LastVehicleTracingCandidateSegments = PaintSamplesBySegmentKey.Num();
-	LastVehicleTracingDrawAttempts = DrawAttempts;
-	LastVehicleTracingDrawnSegments = DrawnRouteSegmentKeys.Num();
-	LastVehicleTracingFailedDraws = DrawAttempts - DrawnRouteSegmentKeys.Num();
-	LastVehicleTracingActiveRenderStates = RouteOverlayRenderer.GetRenderStateCount();
-
-	return true;
 }
 
 void FPathFinderConsoleCommands::StopVehicleTracing()
 {
+	ResetVehicleTracingRenderWork();
 	bVehicleTracingEnabled = false;
 	bNetworkUsageTracingEnabled = false;
+	bNetworkTrafficTracingEnabled = false;
 	bVehicleTracingHasTicked = false;
 	bLastVehicleTracingHadWorld = false;
 	bLastVehicleTracingHadPlayer = false;
 	bLastVehicleTracingHadVehicleSubsystem = false;
-	VehicleTracingLoadWindowsBySegmentKey.Empty();
+	VehicleTracingLoadHistory.Clear();
+	ClearVehicleTracingMembership();
+	VehicleTracingSegmentOccupancy.Clear();
+	VehicleTracingWorld.Reset();
+	VehicleTracingBoundWorld.Reset();
+	bVehicleTracingRouteMembershipChanged = false;
+	bVehicleTracingRouteCacheInitialized = false;
+	bVehicleTracingRouteRebuildRequested = false;
+	VehicleTracingPendingVehicleRefreshes.Empty();
+	VehicleTracingWorkPhase = 0;
+	VehicleTracingInitialRefreshVehicles.Empty();
+	VehicleTracingInitialRefreshCursor = 0;
 	RouteOverlayRenderer.Clear();
 	LastVehicleTracingVehiclesScanned = 0;
 	LastVehicleTracingValidRoutes = 0;
@@ -1995,11 +2927,18 @@ void FPathFinderConsoleCommands::StopVehicleTracing()
 	LastVehicleTracingDrawnSegments = 0;
 	LastVehicleTracingFailedDraws = 0;
 	LastVehicleTracingActiveRenderStates = 0;
+	LastVehicleTracingInitialSnapshotMilliseconds = 0.0;
 
 	if (VehicleTracingTickerHandle.IsValid())
 	{
 		FTSTicker::GetCoreTicker().RemoveTicker(VehicleTracingTickerHandle);
 		VehicleTracingTickerHandle.Reset();
+	}
+	if (RouteOverlayRenderer.HasPendingRemovalWork())
+	{
+		VehicleTracingTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateRaw(this, &FPathFinderConsoleCommands::TickVehicleTracing),
+			0.0f);
 	}
 }
 
@@ -2144,7 +3083,7 @@ void FPathFinderConsoleCommands::ShowRouteMapStatusWithOutput(FOutputDevice& Out
 		? TEXT("absent")
 		: FString::Printf(TEXT("%dx%d"), RenderTargetSize.X, RenderTargetSize.Y);
 	WritePathFinderConsoleLine(&Output, FString::Printf(
-		TEXT("RouteMapStatus world=%s visible=%s initialPopulationRequested=%s redrawPending=%s segments=%d points=%d pendingRefreshes=%d pendingRemovals=%d renderTarget=%s"),
+		TEXT("RouteMapStatus world=%s visible=%s initialPopulationRequested=%s redrawPending=%s segments=%d points=%d pendingRefreshes=%d pendingRemovals=%d pendingDirtyTiles=%d pendingInitializationClears=%d pendingDiagnosticClears=%d renderTarget=%s"),
 		*World->GetName(),
 		*FormatPathFinderBool(RouteMapSubsystem->IsRouteLayerVisible()),
 		*FormatPathFinderBool(RouteMapSubsystem->IsInitialPopulationRequested()),
@@ -2153,6 +3092,9 @@ void FPathFinderConsoleCommands::ShowRouteMapStatusWithOutput(FOutputDevice& Out
 		RouteMapSubsystem->GetRoutePointCount(),
 		RouteMapSubsystem->GetPendingRefreshCount(),
 		RouteMapSubsystem->GetPendingRemovalCount(),
+		RouteMapSubsystem->GetPendingDirtyTileCount(),
+		RouteMapSubsystem->GetPendingInitializationTileClearCount(),
+		RouteMapSubsystem->GetPendingDiagnosticTileClearCount(),
 		*RenderTargetText));
 
 	int32 LayerWidgetCount = 0;
@@ -2167,9 +3109,12 @@ void FPathFinderConsoleCommands::ShowRouteMapStatusWithOutput(FOutputDevice& Out
 		++LayerWidgetCount;
 		UPanelWidget* ParentWidget = LayerWidget->GetParent();
 		WritePathFinderConsoleLine(&Output, FString::Printf(
-			TEXT("  layer name=%s parent=%s visibility=%d visible=%s cached=%s inViewport=%s"),
+			TEXT("  layer name=%s parent=%s umgIndex=%d slateIndex=%d parentChildren=%d visibility=%d visible=%s cached=%s inViewport=%s"),
 			*LayerWidget->GetName(),
 			ParentWidget != nullptr ? *ParentWidget->GetName() : TEXT("none"),
+			ParentWidget != nullptr ? ParentWidget->GetChildIndex(LayerWidget) : INDEX_NONE,
+			FindCachedSlateChildIndex(ParentWidget, LayerWidget),
+			ParentWidget != nullptr ? ParentWidget->GetChildrenCount() : 0,
 			static_cast<int32>(LayerWidget->GetVisibility()),
 			*FormatPathFinderBool(LayerWidget->IsVisible()),
 			*FormatPathFinderBool(LayerWidget->GetCachedWidget().IsValid()),
@@ -2213,7 +3158,7 @@ void FPathFinderConsoleCommands::ShowRouteMapStatusWithOutput(FOutputDevice& Out
 		UPanelWidget* MapTargetPanel = Cast<UPanelWidget>(MapTargetWidget);
 		UPanelWidget* MapTargetParent = MapTargetWidget != nullptr ? MapTargetWidget->GetParent() : nullptr;
 		WritePathFinderConsoleLine(&Output, FString::Printf(
-			TEXT("  vanillaMap name=%s cached=%s visible=%s mMapClass=%s mMapIsPanel=%s mMapAllowsMultiple=%s mMapParent=%s mMapParentClass=%s"),
+			TEXT("  vanillaMap name=%s cached=%s visible=%s mMapClass=%s mMapIsPanel=%s mMapAllowsMultiple=%s mMapParent=%s mMapParentClass=%s mMapUmgIndex=%d mMapSlateIndex=%d"),
 			*MapWidget->GetName(),
 			*FormatPathFinderBool(MapWidget->GetCachedWidget().IsValid()),
 			*FormatPathFinderBool(MapWidget->IsVisible()),
@@ -2221,9 +3166,327 @@ void FPathFinderConsoleCommands::ShowRouteMapStatusWithOutput(FOutputDevice& Out
 			*FormatPathFinderBool(MapTargetPanel != nullptr),
 			*FormatPathFinderBool(MapTargetPanel != nullptr && MapTargetPanel->CanHaveMultipleChildren()),
 			MapTargetParent != nullptr ? *MapTargetParent->GetName() : TEXT("none"),
-			MapTargetParent != nullptr ? *MapTargetParent->GetClass()->GetName() : TEXT("none")));
+			MapTargetParent != nullptr ? *MapTargetParent->GetClass()->GetName() : TEXT("none"),
+			MapTargetParent != nullptr ? MapTargetParent->GetChildIndex(MapTargetWidget) : INDEX_NONE,
+			FindCachedSlateChildIndex(MapTargetParent, MapTargetWidget)));
 	}
 	WritePathFinderConsoleLine(&Output, FString::Printf(TEXT("RouteMapStatus vanillaMapWidgets=%d"), VanillaMapWidgetCount));
+}
+
+void FPathFinderConsoleCommands::ShowRouteMapAlphaStatusWithOutput(FOutputDevice& Output) const
+{
+	UWorld* World = ResolveWorld();
+	UGameInstance* GameInstance = World != nullptr ? World->GetGameInstance() : nullptr;
+	UPathFinderRouteMapSubsystem* RouteMapSubsystem = GameInstance != nullptr
+		? GameInstance->GetSubsystem<UPathFinderRouteMapSubsystem>()
+		: nullptr;
+	UCanvasRenderTarget2D* RenderTarget = RouteMapSubsystem != nullptr ? RouteMapSubsystem->AcquireRenderTarget() : nullptr;
+	FTextureRenderTargetResource* RenderTargetResource = RenderTarget != nullptr
+		? RenderTarget->GameThread_GetRenderTargetResource()
+		: nullptr;
+	if (RenderTargetResource == nullptr)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("RouteMapAlphaStatus renderTarget=unavailable"));
+		return;
+	}
+
+	const int32 MaximumX = RenderTarget->SizeX - 1;
+	const int32 MaximumY = RenderTarget->SizeY - 1;
+	const TArray<FIntPoint> SamplePoints =
+	{
+		FIntPoint(0, 0),
+		FIntPoint(MaximumX / 2, 0),
+		FIntPoint(MaximumX, 0),
+		FIntPoint(0, MaximumY / 2),
+		FIntPoint(MaximumX / 2, MaximumY / 2),
+		FIntPoint(MaximumX, MaximumY / 2),
+		FIntPoint(0, MaximumY),
+		FIntPoint(MaximumX / 2, MaximumY),
+		FIntPoint(MaximumX, MaximumY)
+	};
+
+	FString SampleText;
+	for (const FIntPoint& SamplePoint : SamplePoints)
+	{
+		FColor PixelColor;
+		const bool bReadSucceeded = ReadRouteMapPixel(RenderTarget, SamplePoint, PixelColor);
+		if (!SampleText.IsEmpty())
+		{
+			SampleText.Append(TEXT(" "));
+		}
+		SampleText.Append(bReadSucceeded
+			? FString::Printf(TEXT("(%d,%d)=rgba(%d,%d,%d,%d)"), SamplePoint.X, SamplePoint.Y, PixelColor.R, PixelColor.G, PixelColor.B, PixelColor.A)
+			: FString::Printf(TEXT("(%d,%d)=read-failed"), SamplePoint.X, SamplePoint.Y));
+	}
+	WritePathFinderConsoleLine(&Output, FString::Printf(TEXT("RouteMapAlphaStatus %s"), *SampleText));
+}
+
+void FPathFinderConsoleCommands::ShowRouteMapTileStatusWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	UPathFinderRouteMapSubsystem* RouteMapSubsystem = ResolveRouteMapSubsystem(ResolveWorld());
+	int32 TileX = INDEX_NONE;
+	int32 TileY = INDEX_NONE;
+	int32 TileIndex = INDEX_NONE;
+	if (Args.Num() != 2 || !TryParseRouteMapTileCoordinates(Args, 0, RouteMapSubsystem, TileX, TileY, TileIndex))
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapTileStatus <tileX> <tileY>"));
+		return;
+	}
+
+	UCanvasRenderTarget2D* RenderTarget = RouteMapSubsystem->AcquireRenderTarget();
+	const int32 TileCountPerAxis = RouteMapSubsystem->GetTileCountPerAxis();
+	const int32 TileWidth = RenderTarget != nullptr ? RenderTarget->SizeX / TileCountPerAxis : 0;
+	const FIntPoint CenterPixel(
+		TileX * TileWidth + TileWidth / 2,
+		TileY * TileWidth + TileWidth / 2);
+	FColor PixelColor;
+	const bool bReadSucceeded = ReadRouteMapPixel(RenderTarget, CenterPixel, PixelColor);
+	WritePathFinderConsoleLine(&Output, bReadSucceeded
+		? FString::Printf(
+			TEXT("RouteMapTileStatus tile=(%d,%d) index=%d segments=%d center=(%d,%d) rgba=(%d,%d,%d,%d)"),
+			TileX,
+			TileY,
+			TileIndex,
+			RouteMapSubsystem->GetTileSegmentCount(TileIndex),
+			CenterPixel.X,
+			CenterPixel.Y,
+			PixelColor.R,
+			PixelColor.G,
+			PixelColor.B,
+			PixelColor.A)
+		: FString::Printf(TEXT("RouteMapTileStatus tile=(%d,%d) index=%d read-failed"), TileX, TileY, TileIndex));
+}
+
+void FPathFinderConsoleCommands::SetRouteMapVisibilityWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	UWorld* World = ResolveWorld();
+	UGameInstance* GameInstance = World != nullptr ? World->GetGameInstance() : nullptr;
+	UPathFinderRouteMapSubsystem* RouteMapSubsystem = GameInstance != nullptr
+		? GameInstance->GetSubsystem<UPathFinderRouteMapSubsystem>()
+		: nullptr;
+	if (RouteMapSubsystem == nullptr || Args.Num() != 1)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapVisibility <on|off|toggle>"));
+		return;
+	}
+
+	if (Args[0].Equals(TEXT("toggle"), ESearchCase::IgnoreCase))
+	{
+		RouteMapSubsystem->ToggleRouteLayerVisibility();
+	}
+	else
+	{
+		bool bVisible = false;
+		if (!TryParsePathFinderToggle(Args[0], bVisible))
+		{
+			WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapVisibility <on|off|toggle>"));
+			return;
+		}
+		RouteMapSubsystem->SetRouteLayerVisible(bVisible);
+	}
+	WritePathFinderConsoleLine(&Output, FString::Printf(TEXT("RouteMapVisibility visible=%s"), *FormatPathFinderBool(RouteMapSubsystem->IsRouteLayerVisible())));
+}
+
+void FPathFinderConsoleCommands::SetRouteMapLayerOpacityWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	float Opacity = 0.0f;
+	if (Args.Num() != 1 || !LexTryParseString(Opacity, *Args[0]) || Opacity < 0.0f || Opacity > 1.0f)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapLayerOpacity <0..1>"));
+		return;
+	}
+
+	UWorld* World = ResolveWorld();
+	int32 UpdatedLayerCount = 0;
+	for (TObjectIterator<UPathFinderRouteMapLayerWidget> LayerWidgetIterator; LayerWidgetIterator; ++LayerWidgetIterator)
+	{
+		UPathFinderRouteMapLayerWidget* LayerWidget = *LayerWidgetIterator;
+		if (IsValid(LayerWidget) &&
+			!LayerWidget->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) &&
+			LayerWidget->GetWorld() == World)
+		{
+			LayerWidget->SetRenderOpacity(Opacity);
+			++UpdatedLayerCount;
+		}
+	}
+	WritePathFinderConsoleLine(&Output, FString::Printf(TEXT("RouteMapLayerOpacity opacity=%.3f layers=%d"), Opacity, UpdatedLayerCount));
+}
+
+void FPathFinderConsoleCommands::SetRouteMapLayerOrderWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	const bool bPlaceAboveMap = Args.Num() == 1 && Args[0].Equals(TEXT("above-map"), ESearchCase::IgnoreCase);
+	const bool bPlaceBelowMap = Args.Num() == 1 && Args[0].Equals(TEXT("below-map"), ESearchCase::IgnoreCase);
+	const bool bPlaceAtTop = Args.Num() == 1 && Args[0].Equals(TEXT("top"), ESearchCase::IgnoreCase);
+	if (!bPlaceAboveMap && !bPlaceBelowMap && !bPlaceAtTop)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapLayerOrder <above-map|below-map|top>"));
+		return;
+	}
+
+	UWorld* World = ResolveWorld();
+	int32 UpdatedLayerCount = 0;
+	for (TObjectIterator<UPathFinderRouteMapLayerWidget> LayerWidgetIterator; LayerWidgetIterator; ++LayerWidgetIterator)
+	{
+		UPathFinderRouteMapLayerWidget* LayerWidget = *LayerWidgetIterator;
+		UPanelWidget* ParentWidget = IsValid(LayerWidget) && LayerWidget->GetWorld() == World ? LayerWidget->GetParent() : nullptr;
+		if (ParentWidget == nullptr)
+		{
+			continue;
+		}
+
+		int32 VanillaMapIndex = INDEX_NONE;
+		for (int32 ChildIndex = 0; ChildIndex < ParentWidget->GetChildrenCount(); ++ChildIndex)
+		{
+			UWidget* Child = ParentWidget->GetChildAt(ChildIndex);
+			if (Child != nullptr && Child->GetName() == TEXT("mMap"))
+			{
+				VanillaMapIndex = ChildIndex;
+				break;
+			}
+		}
+		if (VanillaMapIndex == INDEX_NONE)
+		{
+			continue;
+		}
+
+		const int32 CurrentLayerIndex = ParentWidget->GetChildIndex(LayerWidget);
+		const int32 DestinationIndex = bPlaceAtTop
+			? ParentWidget->GetChildrenCount() - 1
+			: bPlaceAboveMap
+				? (CurrentLayerIndex < VanillaMapIndex ? VanillaMapIndex : VanillaMapIndex + 1)
+				: (CurrentLayerIndex < VanillaMapIndex ? VanillaMapIndex - 1 : VanillaMapIndex);
+		ParentWidget->ShiftChild(DestinationIndex, LayerWidget);
+		++UpdatedLayerCount;
+	}
+	WritePathFinderConsoleLine(&Output, FString::Printf(
+		TEXT("RouteMapLayerOrder order=%s layers=%d"),
+		*Args[0].ToLower(),
+		UpdatedLayerCount));
+}
+
+void FPathFinderConsoleCommands::ClearRouteMapWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	FLinearColor ClearColor;
+	if (Args.Num() != 1 || !TryParseRouteMapClearColor(Args[0], ClearColor))
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapClear <transparent|black|magenta>"));
+		return;
+	}
+
+	UWorld* World = ResolveWorld();
+	UGameInstance* GameInstance = World != nullptr ? World->GetGameInstance() : nullptr;
+	UPathFinderRouteMapSubsystem* RouteMapSubsystem = GameInstance != nullptr
+		? GameInstance->GetSubsystem<UPathFinderRouteMapSubsystem>()
+		: nullptr;
+	UCanvasRenderTarget2D* RenderTarget = RouteMapSubsystem != nullptr ? RouteMapSubsystem->AcquireRenderTarget() : nullptr;
+	if (World == nullptr || RenderTarget == nullptr)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("RouteMapClear renderTarget=unavailable"));
+		return;
+	}
+
+	UKismetRenderingLibrary::ClearRenderTarget2D(World, RenderTarget, ClearColor);
+	WritePathFinderConsoleLine(&Output, FString::Printf(TEXT("RouteMapClear color=%s"), *Args[0].ToLower()));
+}
+
+void FPathFinderConsoleCommands::ClearRouteMapTileWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	UPathFinderRouteMapSubsystem* RouteMapSubsystem = ResolveRouteMapSubsystem(ResolveWorld());
+	int32 TileX = INDEX_NONE;
+	int32 TileY = INDEX_NONE;
+	int32 TileIndex = INDEX_NONE;
+	FLinearColor ClearColor;
+	if (Args.Num() != 3 ||
+		!TryParseRouteMapTileCoordinates(Args, 0, RouteMapSubsystem, TileX, TileY, TileIndex) ||
+		!TryParseRouteMapClearColor(Args[2], ClearColor))
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapClearTile <tileX> <tileY> <transparent|black|magenta>"));
+		return;
+	}
+
+	if (RouteMapSubsystem->AcquireRenderTarget() == nullptr)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("RouteMapClearTile renderTarget=unavailable"));
+		return;
+	}
+	RouteMapSubsystem->RequestTileClear(TileIndex, ClearColor);
+	WritePathFinderConsoleLine(&Output, FString::Printf(
+		TEXT("RouteMapClearTile tile=(%d,%d) color=%s queuedDiagnosticClears=%d"),
+		TileX,
+		TileY,
+		*Args[2].ToLower(),
+		RouteMapSubsystem->GetPendingDiagnosticTileClearCount()));
+}
+
+void FPathFinderConsoleCommands::ClearUnoccupiedRouteMapTilesWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	FLinearColor ClearColor;
+	if (Args.Num() != 1 || !TryParseRouteMapClearColor(Args[0], ClearColor))
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapClearUnoccupied <transparent|black|magenta>"));
+		return;
+	}
+
+	UWorld* World = ResolveWorld();
+	UGameInstance* GameInstance = World != nullptr ? World->GetGameInstance() : nullptr;
+	UPathFinderRouteMapSubsystem* RouteMapSubsystem = GameInstance != nullptr
+		? GameInstance->GetSubsystem<UPathFinderRouteMapSubsystem>()
+		: nullptr;
+	if (RouteMapSubsystem == nullptr || RouteMapSubsystem->AcquireRenderTarget() == nullptr)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("RouteMapClearUnoccupied renderTarget=unavailable"));
+		return;
+	}
+
+	RouteMapSubsystem->RequestUnoccupiedTileClear(ClearColor);
+	WritePathFinderConsoleLine(&Output, FString::Printf(
+		TEXT("RouteMapClearUnoccupied color=%s queuedTiles=%d"),
+		*Args[0].ToLower(),
+		RouteMapSubsystem->GetPendingDiagnosticTileClearCount()));
+}
+
+void FPathFinderConsoleCommands::RedrawRouteMapTileWithOutput(const TArray<FString>& Args, FOutputDevice& Output) const
+{
+	UPathFinderRouteMapSubsystem* RouteMapSubsystem = ResolveRouteMapSubsystem(ResolveWorld());
+	int32 TileX = INDEX_NONE;
+	int32 TileY = INDEX_NONE;
+	int32 TileIndex = INDEX_NONE;
+	if (Args.Num() != 2 || !TryParseRouteMapTileCoordinates(Args, 0, RouteMapSubsystem, TileX, TileY, TileIndex))
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("Usage: PathFinder.RouteMapRedrawTile <tileX> <tileY>"));
+		return;
+	}
+
+	if (RouteMapSubsystem->AcquireRenderTarget() == nullptr)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("RouteMapRedrawTile renderTarget=unavailable"));
+		return;
+	}
+	RouteMapSubsystem->RequestTileRedraw(TileIndex);
+	WritePathFinderConsoleLine(&Output, FString::Printf(
+		TEXT("RouteMapRedrawTile tile=(%d,%d) queuedDirtyTiles=%d"),
+		TileX,
+		TileY,
+		RouteMapSubsystem->GetPendingDirtyTileCount()));
+}
+
+void FPathFinderConsoleCommands::RedrawOccupiedRouteMapTilesWithOutput(FOutputDevice& Output) const
+{
+	UWorld* World = ResolveWorld();
+	UGameInstance* GameInstance = World != nullptr ? World->GetGameInstance() : nullptr;
+	UPathFinderRouteMapSubsystem* RouteMapSubsystem = GameInstance != nullptr
+		? GameInstance->GetSubsystem<UPathFinderRouteMapSubsystem>()
+		: nullptr;
+	if (RouteMapSubsystem == nullptr || RouteMapSubsystem->AcquireRenderTarget() == nullptr)
+	{
+		WritePathFinderConsoleLine(&Output, TEXT("RouteMapRedrawOccupied renderTarget=unavailable"));
+		return;
+	}
+
+	RouteMapSubsystem->RequestOccupiedTileRedraw();
+	WritePathFinderConsoleLine(&Output, FString::Printf(
+		TEXT("RouteMapRedrawOccupied queuedTiles=%d"),
+		RouteMapSubsystem->GetPendingDirtyTileCount()));
 }
 
 void FPathFinderConsoleCommands::ToggleMapWithOutput(FOutputDevice& Output) const

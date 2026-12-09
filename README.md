@@ -26,7 +26,11 @@ Adds one centered wall-sign attachment position to the left, right, and rear fac
 
 ### [PathFinder](PathFinder)
 
-Provides vehicle pathfinding debugging tools for Satisfactory. The current work focuses on tracing a route leg for a selected vehicle and visualizing the useful A* path and search frontier so vehicle navigation behavior can be inspected in game.
+Shows vehicle routes on the world map. The Route Dial inspects traffic, locates vehicles and stations, edits routes, and shows flow in pipe networks. The plugin reference is `PathFinder2`.
+
+### [GeoGraph](Geograph)
+
+Marks named factory sites on the world map and in the world. A terrain heatmap and slope measurements help players compare building sites.
 
 ## Repository contents
 

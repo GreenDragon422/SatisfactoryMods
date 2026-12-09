@@ -1,11 +1,14 @@
 #include "PathFinderVehicleRouteCache.h"
 
+using namespace PathFinder::Routing;
+using namespace PathFinder::Vehicle;
+
 #include "PathFinderTraceService.h"
 #include "PathFinderVehicleContext.h"
 #include "WheeledVehicles/FGWheeledVehicle.h"
 #include "WheeledVehicles/FGWheeledVehicleIdentifier.h"
 
-namespace
+namespace PathFinder::VehicleRouteCache
 {
 	FPathFinderVehicleContext MakeRouteCacheVehicleContext(UWorld* World, APlayerController* PlayerController, AFGWheeledVehicleIdentifier* VehicleIdentifier)
 	{
@@ -41,11 +44,14 @@ namespace
 	}
 }
 
+using namespace PathFinder::VehicleRouteCache;
+
 void FPathFinderVehicleRouteCache::Clear()
 {
 	CacheEntriesByVehicle.Empty();
 	RouteSegmentReferenceCounts.Empty();
 	PaintSamplesBySegmentKey.Empty();
+	RouteSegmentKeys.Empty();
 	DirtySegmentKeys.Empty();
 }
 
@@ -61,36 +67,15 @@ FPathFinderVehicleRouteCacheUpdateResult FPathFinderVehicleRouteCache::Update(UW
 			continue;
 		}
 
-		++Result.VehiclesScanned;
 		const TObjectKey<AFGWheeledVehicleIdentifier> VehicleKey(VehicleIdentifier);
 		CurrentVehicleKeys.Add(VehicleKey);
-
-		FVehicleRouteCacheEntry* ExistingCacheEntry = CacheEntriesByVehicle.Find(VehicleKey);
-		const int32 CurrentRouteChangelist = VehicleIdentifier->GetVehicleRouteChangelist();
-		const TArray<FGuid>& CurrentRouteNodeGuids = VehicleIdentifier->GetVehicleRoute();
-		if (ExistingCacheEntry == nullptr ||
-			ExistingCacheEntry->RouteChangelist != CurrentRouteChangelist ||
-			ExistingCacheEntry->RouteNodeGuids != CurrentRouteNodeGuids)
-		{
-			Result.bCacheEntriesChanged = true;
-			if (ExistingCacheEntry != nullptr)
-			{
-				RemoveRouteContribution(*ExistingCacheEntry, Result);
-			}
-
-			FVehicleRouteCacheEntry NewCacheEntry = BuildCacheEntry(World, PlayerController, VehicleIdentifier);
-			FVehicleRouteCacheEntry& StoredCacheEntry = CacheEntriesByVehicle.FindOrAdd(VehicleKey);
-			StoredCacheEntry = MoveTemp(NewCacheEntry);
-			AddRouteContribution(StoredCacheEntry, Result);
-			ExistingCacheEntry = &StoredCacheEntry;
-		}
-
-		if (ExistingCacheEntry != nullptr && ExistingCacheEntry->bRouteTraceValid)
-		{
-			++Result.ValidRoutes;
-			Result.RouteLegs += ExistingCacheEntry->RouteLegs;
-			Result.PaintSampleCount += ExistingCacheEntry->PaintSampleCount;
-		}
+		const FPathFinderVehicleRouteCacheUpdateResult VehicleResult = RefreshVehicle(World, PlayerController, VehicleIdentifier);
+		Result.VehiclesScanned += VehicleResult.VehiclesScanned;
+		Result.ValidRoutes += VehicleResult.ValidRoutes;
+		Result.RouteLegs += VehicleResult.RouteLegs;
+		Result.PaintSampleCount += VehicleResult.PaintSampleCount;
+		Result.bCacheEntriesChanged |= VehicleResult.bCacheEntriesChanged;
+		Result.bRouteMembershipChanged |= VehicleResult.bRouteMembershipChanged;
 	}
 
 	TArray<TObjectKey<AFGWheeledVehicleIdentifier>> StaleVehicleKeys;
@@ -101,19 +86,12 @@ FPathFinderVehicleRouteCacheUpdateResult FPathFinderVehicleRouteCache::Update(UW
 			StaleVehicleKeys.Add(CacheEntry.Key);
 		}
 	}
-
 	for (const TObjectKey<AFGWheeledVehicleIdentifier>& StaleVehicleKey : StaleVehicleKeys)
 	{
-		FVehicleRouteCacheEntry* StaleCacheEntry = CacheEntriesByVehicle.Find(StaleVehicleKey);
-		if (StaleCacheEntry != nullptr)
-		{
-			Result.bCacheEntriesChanged = true;
-			RemoveRouteContribution(*StaleCacheEntry, Result);
-		}
-
-		CacheEntriesByVehicle.Remove(StaleVehicleKey);
+		const FPathFinderVehicleRouteCacheUpdateResult RemovalResult = RemoveVehicle(StaleVehicleKey);
+		Result.bCacheEntriesChanged |= RemovalResult.bCacheEntriesChanged;
+		Result.bRouteMembershipChanged |= RemovalResult.bRouteMembershipChanged;
 	}
-
 	return Result;
 }
 
@@ -126,9 +104,24 @@ FPathFinderVehicleRouteCacheUpdateResult FPathFinderVehicleRouteCache::RefreshVe
 	}
 
 	Result.VehiclesScanned = 1;
-	Result.bCacheEntriesChanged = true;
 	const TObjectKey<AFGWheeledVehicleIdentifier> VehicleKey(VehicleIdentifier);
 	FVehicleRouteCacheEntry* ExistingCacheEntry = CacheEntriesByVehicle.Find(VehicleKey);
+	const TArray<FGuid>& CurrentRouteNodeGuids = VehicleIdentifier->GetVehicleRoute();
+	if (ExistingCacheEntry != nullptr
+		&& ExistingCacheEntry->RouteChangelist == VehicleIdentifier->GetVehicleRouteChangelist()
+		&& ExistingCacheEntry->RouteNodeGuids == CurrentRouteNodeGuids
+		&& !ExistingCacheEntry->bRouteTraceInvalidated)
+	{
+		if (ExistingCacheEntry->bRouteTraceValid)
+		{
+			Result.ValidRoutes = 1;
+			Result.RouteLegs = ExistingCacheEntry->RouteLegs;
+			Result.PaintSampleCount = ExistingCacheEntry->PaintSampleCount;
+		}
+		return Result;
+	}
+
+	Result.bCacheEntriesChanged = true;
 	if (ExistingCacheEntry != nullptr)
 	{
 		RemoveRouteContribution(*ExistingCacheEntry, Result);
@@ -172,6 +165,11 @@ const TMap<FString, FPathFinderPaintSample>& FPathFinderVehicleRouteCache::GetPa
 	return PaintSamplesBySegmentKey;
 }
 
+const TArray<FString>& FPathFinderVehicleRouteCache::GetRouteSegmentKeys() const
+{
+	return RouteSegmentKeys;
+}
+
 TSet<FString> FPathFinderVehicleRouteCache::ConsumeDirtySegmentKeys()
 {
 	TSet<FString> DirtySegmentKeysToReturn = MoveTemp(DirtySegmentKeys);
@@ -184,6 +182,21 @@ void FPathFinderVehicleRouteCache::MarkSegmentDirty(const FString& SegmentKey)
 	if (RouteSegmentReferenceCounts.Contains(SegmentKey))
 	{
 		DirtySegmentKeys.Add(SegmentKey);
+		for (TPair<TObjectKey<AFGWheeledVehicleIdentifier>, FVehicleRouteCacheEntry>& CacheEntryPair : CacheEntriesByVehicle)
+		{
+			if (CacheEntryPair.Value.PaintSamplesBySegmentKey.Contains(SegmentKey))
+			{
+				CacheEntryPair.Value.bRouteTraceInvalidated = true;
+			}
+		}
+	}
+}
+
+void FPathFinderVehicleRouteCache::InvalidateRouteTraces()
+{
+	for (TPair<TObjectKey<AFGWheeledVehicleIdentifier>, FVehicleRouteCacheEntry>& CacheEntryPair : CacheEntriesByVehicle)
+	{
+		CacheEntryPair.Value.bRouteTraceInvalidated = true;
 	}
 }
 
@@ -210,7 +223,7 @@ FPathFinderVehicleRouteCache::FVehicleRouteCacheEntry FPathFinderVehicleRouteCac
 		return CacheEntry;
 	}
 
-	const FPathFinderRouteScanResult ScanResult = FPathFinderTraceService::ScanRoute(VehicleContext);
+	const FPathFinderRouteScanResult ScanResult = FPathFinderTraceService::ScanRoute(VehicleContext, false);
 	CacheEntry.bRouteTraceValid = true;
 	CacheEntry.RouteLegs = ScanResult.LegResults.Num();
 	for (const FPathFinderLegResult& LegResult : ScanResult.LegResults)
@@ -244,6 +257,7 @@ void FPathFinderVehicleRouteCache::AddRouteContribution(const FVehicleRouteCache
 		if (bWasInactive)
 		{
 			PaintSamplesBySegmentKey.Add(PaintSampleEntry.Key, PaintSampleEntry.Value);
+			RouteSegmentKeys.Add(PaintSampleEntry.Key);
 			DirtySegmentKeys.Add(PaintSampleEntry.Key);
 			Result.bRouteMembershipChanged = true;
 		}
@@ -268,9 +282,10 @@ void FPathFinderVehicleRouteCache::RemoveRouteContribution(const FVehicleRouteCa
 		--(*ReferenceCount);
 		if (*ReferenceCount <= 0)
 		{
+			DirtySegmentKeys.Add(PaintSampleEntry.Key);
 			RouteSegmentReferenceCounts.Remove(PaintSampleEntry.Key);
 			PaintSamplesBySegmentKey.Remove(PaintSampleEntry.Key);
-			DirtySegmentKeys.Remove(PaintSampleEntry.Key);
+			RouteSegmentKeys.RemoveSingleSwap(PaintSampleEntry.Key, EAllowShrinking::No);
 			Result.bRouteMembershipChanged = true;
 		}
 	}

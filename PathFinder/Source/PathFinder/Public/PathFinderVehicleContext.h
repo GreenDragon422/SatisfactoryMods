@@ -8,6 +8,9 @@ class APlayerController;
 class UFGVehiclePathPreset;
 class UWorld;
 
+namespace PathFinder::Vehicle
+{
+
 struct FPathFinderVehicleContext
 {
 	UWorld* World{nullptr};
@@ -28,3 +31,4 @@ class FPathFinderVehicleContextResolver
 public:
 	static FPathFinderVehicleContext Resolve(UWorld* World);
 };
+}

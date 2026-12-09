@@ -19,6 +19,8 @@ public:
 	bool DrawPaintSample(AFGVehiclePathSegment* SegmentActor, const FLinearColor& Color, bool bColorChanged, const FString& InitialLabelText);
 	void SetLabelText(const FString& LabelText);
 	void SetColor(const FLinearColor& Color);
+	void SetUnlimitedRange(bool bUnlimited);
+	void HideOverlay();
 	bool GetLabelGeometry(
 		FVector& LabelLocation,
 		FRotator& LabelRotation,
@@ -33,8 +35,9 @@ protected:
 
 private:
 	bool EnsureOffsetSpline(AFGVehiclePathSegment* SegmentActor);
+	bool RefreshCullDistance();
 	bool EnsureLabel(const FString& InitialLabelText);
-	void UpdateSplineMeshes(const FLinearColor& Color, bool bColorChanged);
+	bool UpdateSplineMeshes(const FLinearColor& Color, bool bColorChanged);
 	void DestroyOverlayComponents();
 
 	UPROPERTY(Transient)
@@ -42,6 +45,10 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UTextRenderComponent> LabelComponent;
+
+	FString LastLabelText;
+	float OverlayCullDistance = 0.0f;
+	bool bUnlimitedRange = false;
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<USplineMeshComponent>> SplineMeshComponents;

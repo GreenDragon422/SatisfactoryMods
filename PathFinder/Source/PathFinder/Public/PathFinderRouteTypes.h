@@ -2,6 +2,9 @@
 
 #include "CoreMinimal.h"
 
+namespace PathFinder::Routing
+{
+
 enum class EPathFinderLegStatus : uint8
 {
 	NotChecked,
@@ -78,3 +81,4 @@ public:
 	static FString LegStatusToString(EPathFinderLegStatus Status);
 	static float NormalizeTravelDistance(float TravelDistance, float MaxTravelDistance);
 };
+}

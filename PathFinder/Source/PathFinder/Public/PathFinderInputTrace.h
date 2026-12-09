@@ -2,6 +2,9 @@
 
 #include "CoreMinimal.h"
 
+namespace PathFinder::Console
+{
+
 class FPathFinderInputTrace
 {
 public:
@@ -12,3 +15,4 @@ public:
 private:
 	bool bEnabled{false};
 };
+}

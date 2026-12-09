@@ -1,0 +1,32 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"SemVersion": "0.1.0",
+	"GameVersion": ">=491125",
+	"FriendlyName": "PathFinder",
+	"Description": "Displays vehicle routes and route traffic diagnostics on the Satisfactory map.",
+	"Category": "Tools",
+	"CreatedBy": "mikiw",
+	"DocsURL": "https://github.com/GreenDragon422/SatisfactoryMods/tree/main/PathFinder",
+	"SupportURL": "https://github.com/GreenDragon422/SatisfactoryMods/issues",
+	"CanContainContent": true,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"BuiltInInitialFeatureState": "Active",
+	"Modules": [
+		{
+			"Name": "PathFinder",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "SML",
+			"Enabled": true,
+			"SemVersion": "^3.12.0"
+		}
+	]
+}

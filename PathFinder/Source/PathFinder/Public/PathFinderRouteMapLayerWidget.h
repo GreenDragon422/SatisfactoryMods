@@ -11,6 +11,9 @@ class PATHFINDER_API UPathFinderRouteMapLayerWidget : public UUserWidget
 {
 	GENERATED_BODY()
 
+public:
+	static UPathFinderRouteMapLayerWidget* AttachToMapWidget(UUserWidget* MapWidget);
+
 protected:
 	virtual TSharedRef<SWidget> RebuildWidget() override;
 	virtual void NativeConstruct() override;
@@ -19,6 +22,9 @@ protected:
 private:
 	UFUNCTION()
 	void HandleVisibilityChanged(bool bVisible);
+
+	UFUNCTION()
+	void HandleAvailabilityChanged(bool bAvailable);
 
 	void RefreshLayer();
 

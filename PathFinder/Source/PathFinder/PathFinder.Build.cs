@@ -13,11 +13,15 @@ public class PathFinder : ModuleRules
 			"CoreUObject",
 			"Engine",
 			"FactoryGame",
+			"Json",
+			"JsonUtilities",
+			"Niagara",
 			"RenderCore",
 			"Slate",
 			"SlateCore",
 			"SML",
 			"UMG"
 		});
+		PrivateDependencyModuleNames.Add("AIModule");
 	}
 }
