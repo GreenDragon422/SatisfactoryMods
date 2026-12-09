@@ -36,9 +36,9 @@ AGeographWorld::AGeographWorld()
     RootComponent = Mesh;
     Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     Mesh->SetCastShadow(false);
-    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Material(TEXT("/Geograph/M_GeographBorder.M_GeographBorder"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Material(TEXT("/GeoGraph/M_GeographBorder.M_GeographBorder"));
     if (Material.Succeeded()) Mesh->SetMaterial(0, Material.Object);
-    else UE_LOG(LogGeograph, Warning, TEXT("World.Material unavailable path=/Geograph/M_GeographBorder.M_GeographBorder"));
+    else UE_LOG(LogGeograph, Warning, TEXT("World.Material unavailable path=/GeoGraph/M_GeographBorder.M_GeographBorder"));
 }
 
 void GeographInstallWorld(APlayerController* Controller)

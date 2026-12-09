@@ -349,7 +349,7 @@ void UGeographMap::SetHeatmapOpacity(float Opacity)
 UGeographHeatLayer::UGeographHeatLayer(const FObjectInitializer& ObjectInitializer)
     : Super(ObjectInitializer)
 {
-    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Material(TEXT("/Geograph/M_GeographHeatmap.M_GeographHeatmap"));
+    static ConstructorHelpers::FObjectFinder<UMaterialInterface> Material(TEXT("/GeoGraph/M_GeographHeatmap.M_GeographHeatmap"));
     HeatMaterialAsset = Material.Object;
 }
 
